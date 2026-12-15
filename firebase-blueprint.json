@@ -1,0 +1,195 @@
+{
+  "entities": {
+    "Classroom": {
+      "title": "Classroom",
+      "description": "Teacher-created classroom code required before students can submit scores to Firestore",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Uppercase classroom code set by the teacher (3-20 chars)",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[A-Z0-9_-]{3,20}$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Classroom label e.g. ป.3/1 วิทยาศาสตร์",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "teacherUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-:]+$"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the classroom currently accepts student score submissions"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "title", "teacherUid", "active", "createdAt", "updatedAt"]
+    },
+    "StudentSession": {
+      "title": "StudentSession",
+      "description": "Student gameplay score and stage mastery record linked to a player Auth UID and classroom code",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID (Anonymous or Google) of the player who owns this session",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-:]+$"
+        },
+        "classCode": {
+          "type": "string",
+          "description": "Teacher-issued classroom code verified against /classrooms/{classCode}",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[A-Z0-9_-]{3,20}$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Display name entered by the student",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "Local YYYY-MM-DD date string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "playedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of latest activity",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "totalScore": {
+          "type": "integer",
+          "description": "Cumulative score earned in this play session (0 to 2400)"
+        },
+        "totalStars": {
+          "type": "integer",
+          "description": "Total stars earned across 4 mission stages (0 to 12)"
+        },
+        "totalCorrect": {
+          "type": "integer",
+          "description": "Total correct quiz answers (0 to 12)"
+        },
+        "totalWrong": {
+          "type": "integer",
+          "description": "Total wrong quiz answers (0 to 12)"
+        },
+        "totalQuestions": {
+          "type": "integer",
+          "description": "Total quiz questions answered (0 to 12)"
+        },
+        "accuracyPercent": {
+          "type": "number",
+          "description": "Accuracy percentage (0 to 100) or null"
+        },
+        "discoveredCount": {
+          "type": "integer",
+          "description": "Number of magnetic/non-magnetic objects discovered (0 to 8)"
+        },
+        "completedStagesCount": {
+          "type": "integer",
+          "description": "Number of stages passed (0 to 4)"
+        },
+        "isLegacyRecord": {
+          "type": "boolean",
+          "description": "Whether this record originated from a legacy LocalStorage save"
+        },
+        "stageDetails": {
+          "type": "object",
+          "description": "Immutable per-stage attempt summary keyed by stage ID strings '1' through '4'"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when session record was first created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "classCode",
+        "studentName",
+        "dateKey",
+        "playedAt",
+        "totalScore",
+        "totalStars",
+        "totalCorrect",
+        "totalWrong",
+        "totalQuestions",
+        "accuracyPercent",
+        "discoveredCount",
+        "completedStagesCount",
+        "isLegacyRecord",
+        "stageDetails",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeacherRole": {
+      "title": "TeacherRole",
+      "description": "Authorized teacher account allowed to read class-wide student score reports and manage classrooms",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-:]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/classrooms/{classCode}": {
+      "schema": { "$ref": "#/entities/Classroom" },
+      "description": "Active classroom codes created by verified teachers"
+    },
+    "/student_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/StudentSession" },
+      "description": "Centralized student play records bound to player UID and active classroom code"
+    },
+    "/teachers/{teacherUid}": {
+      "schema": { "$ref": "#/entities/TeacherRole" },
+      "description": "Teacher allowlist documents managed by the primary teacher"
+    }
+  }
+}

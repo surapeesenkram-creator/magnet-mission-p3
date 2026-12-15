@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+DRAFT_firestore.rules
+firestore.rules.bak
+firestore.rules.final
+security_spec.md

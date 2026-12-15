@@ -1,0 +1,332 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all paths unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Allows BOTH Firebase Anonymous Auth (students) and Google Auth
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Strictly reserved for verified Teacher Google accounts ONLY (never required for students)
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-:]+$');
+    }
+
+    function isValidClassCode(code) {
+      return code is string && code.size() >= 3 && code.size() <= 20 && code.matches('^[A-Z0-9_-]+$');
+    }
+
+    function isTeacher() {
+      return isVerifiedEmail() &&
+        exists(/databases/$(database)/documents/teachers/$(request.auth.uid));
+    }
+
+    function isActiveClassroom(code) {
+      return isValidClassCode(code) &&
+        exists(/databases/$(database)/documents/classrooms/$(code)) &&
+        get(/databases/$(database)/documents/classrooms/$(code)).data.active == true;
+    }
+
+    function isValidAccuracy(acc, totalQuestions, totalCorrect) {
+      return (totalQuestions == 0 && acc == null) ||
+        (totalQuestions > 0 &&
+          (acc is int || acc is float) &&
+          acc >= 0 && acc <= 100 &&
+          math.abs(acc - (totalCorrect * 100.0 / totalQuestions)) <= 0.2);
+    }
+
+    // --- Stage Formula & Integrity Validation ---
+    function isValidStageDetail(d, expectedStageId) {
+      return d is map &&
+        d.keys().hasAll(['stageId', 'score', 'correct', 'wrong', 'total', 'stars', 'passed', 'completedAt']) &&
+        d.keys().hasOnly(['stageId', 'score', 'correct', 'wrong', 'total', 'stars', 'passed', 'completedAt']) &&
+        d.stageId is int && d.stageId == expectedStageId &&
+        d.total is int && d.total == 3 &&
+        d.correct is int && d.correct >= 0 && d.correct <= 3 &&
+        d.wrong is int && d.wrong >= 0 && d.wrong <= 3 &&
+        (d.correct + d.wrong) == d.total &&
+        d.stars is int &&
+        ((d.correct == 3 && d.stars == 3) || (d.correct == 2 && d.stars == 2) || (d.correct <= 1 && d.stars == 1)) &&
+        d.score is int && d.score == (d.correct * 100 + d.stars * 50) &&
+        d.passed is bool && d.passed == true &&
+        d.completedAt is string && d.completedAt.size() >= 10 && d.completedAt.size() <= 40;
+    }
+
+    function stageScore(m, k) {
+      return k in m ? m[k].score : 0;
+    }
+
+    function stageStars(m, k) {
+      return k in m ? m[k].stars : 0;
+    }
+
+    function stageCorrect(m, k) {
+      return k in m ? m[k].correct : 0;
+    }
+
+    function stageWrong(m, k) {
+      return k in m ? m[k].wrong : 0;
+    }
+
+    function stageTotal(m, k) {
+      return k in m ? m[k].total : 0;
+    }
+
+    function stagePassed(m, k) {
+      return (k in m && m[k].passed) ? 1 : 0;
+    }
+
+    function isValidStageDetailsMap(m) {
+      return m is map &&
+        m.keys().hasOnly(['1', '2', '3', '4']) &&
+        (!('1' in m) || isValidStageDetail(m['1'], 1)) &&
+        (!('2' in m) || isValidStageDetail(m['2'], 2)) &&
+        (!('3' in m) || isValidStageDetail(m['3'], 3)) &&
+        (!('4' in m) || isValidStageDetail(m['4'], 4));
+    }
+
+    function sumStageScores(m) {
+      return stageScore(m, '1') + stageScore(m, '2') + stageScore(m, '3') + stageScore(m, '4');
+    }
+
+    function sumStageStars(m) {
+      return stageStars(m, '1') + stageStars(m, '2') + stageStars(m, '3') + stageStars(m, '4');
+    }
+
+    function sumStageCorrect(m) {
+      return stageCorrect(m, '1') + stageCorrect(m, '2') + stageCorrect(m, '3') + stageCorrect(m, '4');
+    }
+
+    function sumStageWrong(m) {
+      return stageWrong(m, '1') + stageWrong(m, '2') + stageWrong(m, '3') + stageWrong(m, '4');
+    }
+
+    function sumStageTotal(m) {
+      return stageTotal(m, '1') + stageTotal(m, '2') + stageTotal(m, '3') + stageTotal(m, '4');
+    }
+
+    function sumStagePassed(m) {
+      return stagePassed(m, '1') + stagePassed(m, '2') + stagePassed(m, '3') + stagePassed(m, '4');
+    }
+
+    function isValidStudentSession(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'classCode',
+          'studentName',
+          'dateKey',
+          'playedAt',
+          'totalScore',
+          'totalStars',
+          'totalCorrect',
+          'totalWrong',
+          'totalQuestions',
+          'accuracyPercent',
+          'discoveredCount',
+          'completedStagesCount',
+          'isLegacyRecord',
+          'stageDetails',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'classCode',
+          'studentName',
+          'dateKey',
+          'playedAt',
+          'totalScore',
+          'totalStars',
+          'totalCorrect',
+          'totalWrong',
+          'totalQuestions',
+          'accuracyPercent',
+          'discoveredCount',
+          'completedStagesCount',
+          'isLegacyRecord',
+          'stageDetails',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        isValidClassCode(data.classCode) &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 60 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.playedAt is string && data.playedAt.size() >= 10 && data.playedAt.size() <= 40 &&
+        data.discoveredCount is int && data.discoveredCount >= 0 && data.discoveredCount <= 8 &&
+        data.isLegacyRecord is bool && data.isLegacyRecord == false &&
+        isValidStageDetailsMap(data.stageDetails) &&
+        data.totalStars is int && data.totalStars == sumStageStars(data.stageDetails) &&
+        data.totalCorrect is int && data.totalCorrect == sumStageCorrect(data.stageDetails) &&
+        data.totalWrong is int && data.totalWrong == sumStageWrong(data.stageDetails) &&
+        data.totalQuestions is int && data.totalQuestions == sumStageTotal(data.stageDetails) &&
+        data.completedStagesCount is int && data.completedStagesCount == sumStagePassed(data.stageDetails) &&
+        data.totalScore is int &&
+        data.totalScore >= (sumStageScores(data.stageDetails) + data.discoveredCount * 50) &&
+        data.totalScore <= (sumStageScores(data.stageDetails) + data.discoveredCount * 50 + 200) &&
+        data.totalScore <= 2400 &&
+        isValidAccuracy(data.accuracyPercent, data.totalQuestions, data.totalCorrect) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function stagesNotTampered(prevMap, nextMap) {
+      return (!('1' in prevMap) || ('1' in nextMap && nextMap['1'] == prevMap['1'])) &&
+        (!('2' in prevMap) || ('2' in nextMap && nextMap['2'] == prevMap['2'])) &&
+        (!('3' in prevMap) || ('3' in nextMap && nextMap['3'] == prevMap['3'])) &&
+        (!('4' in prevMap) || ('4' in nextMap && nextMap['4'] == prevMap['4']));
+    }
+
+    function isValidClassroom(data, code) {
+      return data.keys().hasAll(['code', 'title', 'teacherUid', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['code', 'title', 'teacherUid', 'active', 'createdAt', 'updatedAt']) &&
+        isValidClassCode(data.code) &&
+        data.code == code &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 60 &&
+        isValidId(data.teacherUid) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherRole(data, teacherUid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == teacherUid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.createdAt is timestamp;
+    }
+
+    // --- Collection: Teacher-Managed Classrooms ---
+    match /classrooms/{classCode} {
+      // Students (Anonymous or Google) may check ONLY a single exact classroom code they typed; cannot list all classrooms
+      allow get: if isSignedIn() && isValidClassCode(classCode);
+
+      // Only verified Teacher accounts can list all classrooms
+      allow list: if isTeacher();
+
+      allow create: if isVerifiedEmail() &&
+        isValidClassCode(classCode) &&
+        isValidClassroom(incoming(), classCode) &&
+        incoming().teacherUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isTeacher();
+
+      allow update: if isVerifiedEmail() &&
+        isValidClassCode(classCode) &&
+        isValidClassroom(incoming(), classCode) &&
+        incoming().teacherUid == existing().teacherUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'active', 'updatedAt']) &&
+        isTeacher();
+
+      allow delete: if isVerifiedEmail() && isValidClassCode(classCode) && isTeacher();
+    }
+
+    // --- Collection: Centralized Student Gameplay Records ---
+    match /student_sessions/{sessionId} {
+      // Students (Anonymous UID) may get ONLY non-existent pre-create check or their own ownerUid doc; Teachers may get any
+      allow get: if isSignedIn() &&
+        isValidId(sessionId) &&
+        (resource == null || existing().ownerUid == request.auth.uid || isTeacher());
+
+      // Students (Anonymous UID) must query where('ownerUid', '==', auth.uid); Teachers may list all class scores
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isTeacher());
+
+      // Students (Anonymous UID via isSignedIn) may create their own session bound to an active classroom
+      allow create: if isSignedIn() &&
+        isValidId(sessionId) &&
+        isValidStudentSession(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isActiveClassroom(incoming().classCode);
+
+      // Students (Anonymous UID via isSignedIn) may progress ONLY their own uncompleted (< 4 stages) session
+      allow update: if isSignedIn() &&
+        isValidId(sessionId) &&
+        isValidStudentSession(incoming()) &&
+        existing().ownerUid == request.auth.uid &&
+        existing().completedStagesCount < 4 &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().classCode == existing().classCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().totalScore >= existing().totalScore &&
+        incoming().completedStagesCount >= existing().completedStagesCount &&
+        stagesNotTampered(existing().stageDetails, incoming().stageDetails) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentName',
+          'dateKey',
+          'playedAt',
+          'updatedAt',
+          'totalScore',
+          'totalStars',
+          'totalCorrect',
+          'totalWrong',
+          'totalQuestions',
+          'accuracyPercent',
+          'discoveredCount',
+          'completedStagesCount',
+          'isLegacyRecord',
+          'stageDetails'
+        ]) &&
+        isActiveClassroom(incoming().classCode);
+
+      allow delete: if isVerifiedEmail() && isValidId(sessionId) && isTeacher();
+    }
+
+    // --- Collection: Authorized Teachers Allowlist ---
+    match /teachers/{teacherUid} {
+      allow get: if isVerifiedEmail() &&
+        isValidId(teacherUid) &&
+        request.auth.uid == teacherUid;
+
+      allow list: if false;
+
+      allow create: if false;
+
+      allow update: if isTeacher() &&
+        isValidId(teacherUid) &&
+        request.auth.uid == teacherUid &&
+        isValidTeacherRole(incoming(), teacherUid) &&
+        (
+          (
+            'createdAt' in existing() &&
+            existing().createdAt is timestamp &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName'])
+          ) ||
+          (
+            !('createdAt' in existing()) &&
+            incoming().createdAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['createdAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+  }
+}
