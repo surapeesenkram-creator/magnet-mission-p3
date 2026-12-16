@@ -27,6 +27,7 @@ import {
   formatCloudSyncError,
   isValidClassCodeFormat,
   normalizeClassCode,
+  syncAllLocalRecordsToCloud,
   syncStudentSessionToCloud,
   verifyClassroomCode,
 } from './utils/cloudScoreSync';
@@ -78,6 +79,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<string | null>(null);
+  const [cloudSyncRevision, setCloudSyncRevision] = useState(0);
   const [classroomCheck, setClassroomCheck] = useState<{
     valid: boolean;
     code: string;
@@ -119,23 +121,29 @@ export default function App() {
       }
       setFirebaseUser(user);
       if (!user) return;
+      const allRecords = loadTeacherRecords();
       const activeId = saveDataRef.current.activeSessionId;
-      const currentRecord = loadTeacherRecords().find((r) => r.id === activeId);
-      if (
-        currentRecord &&
-        isValidClassCodeFormat(currentRecord.classCode) &&
-        !currentRecord.isLegacyRecord
-      ) {
-        try {
-          const res = await syncStudentSessionToCloud(currentRecord, user);
-          if (res.synced) {
-            setCloudSyncStatus('ซิงก์คะแนนล่าสุดขึ้นฐานข้อมูลกลางแล้ว');
-          } else if (res.reason) {
-            setCloudSyncStatus(res.reason);
-          }
-        } catch (err) {
-          setCloudSyncStatus(formatCloudSyncError(err));
+      const orderedRecords = [
+        ...allRecords.filter((r) => r.id === activeId),
+        ...allRecords.filter((r) => r.id !== activeId),
+      ];
+      const fallbackCode = isValidClassCodeFormat(saveDataRef.current.classCode)
+        ? normalizeClassCode(saveDataRef.current.classCode ?? '')
+        : undefined;
+      try {
+        const batch = await syncAllLocalRecordsToCloud(orderedRecords, user, fallbackCode);
+        if (batch.syncedCount > 0) {
+          setCloudSyncRevision((v) => v + 1);
+          setCloudSyncStatus(
+            batch.failedCount > 0 && batch.lastErrorReason
+              ? `ซิงก์สำเร็จ ${batch.syncedCount} รายการ · ไม่สำเร็จ ${batch.failedCount} รายการ: ${batch.lastErrorReason}`
+              : 'ซิงก์คะแนนล่าสุดขึ้นฐานข้อมูลกลางแล้ว'
+          );
+        } else if (batch.failedCount > 0 && batch.lastErrorReason) {
+          setCloudSyncStatus(batch.lastErrorReason);
         }
+      } catch (err) {
+        setCloudSyncStatus(formatCloudSyncError(err));
       }
     });
     return unsub;
@@ -153,6 +161,17 @@ export default function App() {
           setFirebaseUser(user);
         }
         const res = await syncStudentSessionToCloud(rec, user);
+        const otherEligible = recordsList.filter(
+          (r) => r.id !== sessionId && !r.isLegacyRecord && isValidClassCodeFormat(r.classCode)
+        );
+        const otherBatch =
+          otherEligible.length > 0
+            ? await syncAllLocalRecordsToCloud(otherEligible, user)
+            : { syncedCount: 0, failedCount: 0 };
+
+        if (res.synced || otherBatch.syncedCount > 0) {
+          setCloudSyncRevision((v) => v + 1);
+        }
         if (res.synced) {
           setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${rec.classCode} เรียบร้อยแล้ว`);
         } else if (res.reason) {
@@ -183,17 +202,24 @@ export default function App() {
       if (check.valid) {
         const activeId = saveDataRef.current.activeSessionId;
         const recs = loadTeacherRecords();
-        const activeRec = recs.find((r) => r.id === activeId);
-        if (activeRec && !activeRec.isLegacyRecord) {
-          const updatedRec: StudentPlayRecord = { ...activeRec, classCode: check.code };
+        const orderedRecs = [
+          ...recs.filter((r) => r.id === activeId),
+          ...recs.filter((r) => r.id !== activeId),
+        ];
+        if (orderedRecs.some((r) => !r.isLegacyRecord && r.completedStagesCount > 0)) {
           const user =
             auth.currentUser ?? firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
           setFirebaseUser(user);
-          const res = await syncStudentSessionToCloud(updatedRec, user);
-          if (res.synced) {
-            setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${check.code} เรียบร้อยแล้ว`);
-          } else if (res.reason) {
-            setCloudSyncStatus(res.reason);
+          const batch = await syncAllLocalRecordsToCloud(orderedRecs, user, check.code);
+          if (batch.syncedCount > 0) {
+            setCloudSyncRevision((v) => v + 1);
+          }
+          if (batch.syncedCount > 0 && batch.failedCount === 0) {
+            setCloudSyncStatus(
+              `ซิงก์คะแนนเข้าห้องเรียน ${check.code} เรียบร้อยแล้ว (${batch.syncedCount} รายการ)`
+            );
+          } else if (batch.lastErrorReason) {
+            setCloudSyncStatus(batch.lastErrorReason);
           }
         }
       }
@@ -670,6 +696,7 @@ export default function App() {
           records={teacherRecords}
           firebaseUser={firebaseUser}
           cloudSyncBusy={cloudSyncBusy}
+          cloudSyncRevision={cloudSyncRevision}
           onSignInCloud={handleSignInCloud}
           onSignOutCloud={handleSignOutCloud}
           onClose={() => setShowTeacherDashboard(false)}

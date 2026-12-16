@@ -46,6 +46,7 @@ interface TeacherDashboardProps {
   records: StudentPlayRecord[];
   firebaseUser: User | null;
   cloudSyncBusy: boolean;
+  cloudSyncRevision?: number;
   onSignInCloud: () => void;
   onSignOutCloud: () => void;
   onClose: () => void;
@@ -65,6 +66,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   records,
   firebaseUser,
   cloudSyncBusy,
+  cloudSyncRevision = 0,
   onSignInCloud,
   onSignOutCloud,
   onClose,
@@ -136,7 +138,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   useEffect(() => {
     void refreshCloudRecords();
-  }, [refreshCloudRecords]);
+  }, [refreshCloudRecords, cloudSyncRevision]);
 
   // Always merge fresh LocalStorage backup + Firestore central records
   const liveRecords = useMemo(() => {

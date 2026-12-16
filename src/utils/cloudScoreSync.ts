@@ -65,6 +65,7 @@ const inFlightSessionSyncs = new Map<
   string,
   Promise<{ synced: boolean; reason?: string }>
 >();
+const confirmedCompletedSessions = new Set<string>();
 
 function toValidIsoTimestamp(raw: unknown, fallbackIso: string): string {
   if (typeof raw === 'string') {
@@ -114,7 +115,7 @@ function buildValidatedPayload(
 ) {
   const rawName = typeof record.studentName === 'string' ? record.studentName : '';
   const studentName =
-    (rawName || 'นักเรียนไม่ระบุชื่อ').trim().slice(0, 60) ||
+    (rawName || 'นักเรียนไม่ระบุชื่อ').trim().slice(0, 60).trim() ||
     'นักเรียนไม่ระบุชื่อ';
   const fallbackIso = new Date().toISOString();
   const playedAt = toValidIsoTimestamp(record.playedAt, fallbackIso);
@@ -716,6 +717,7 @@ export async function syncStudentSessionToCloud(
   record: StudentPlayRecord,
   user: User
 ): Promise<{ synced: boolean; reason?: string }> {
+  await auth.authStateReady();
   const activeUser = auth.currentUser ?? user;
   if (!activeUser?.uid) {
     return { synced: false, reason: 'ยังไม่มีรหัสผู้เล่น Firebase Auth (isSignedIn = false)' };
@@ -732,12 +734,29 @@ export async function syncStudentSessionToCloud(
   }
 
   const docId = sanitizeSessionId(record.id);
+  const confirmedKey = `${activeUser.uid}:${docId}`;
+  if (record.completedStagesCount >= 4 && confirmedCompletedSessions.has(confirmedKey)) {
+    return { synced: true };
+  }
+
   const previousSync = inFlightSessionSyncs.get(docId);
 
   const runSync = async (): Promise<{ synced: boolean; reason?: string }> => {
+    await auth.authStateReady();
     const currentUser = auth.currentUser ?? activeUser;
     if (!currentUser?.uid) {
       return { synced: false, reason: 'สถานะการเข้าสู่ระบบหลุดก่อนส่งข้อมูล (isSignedIn = false)' };
+    }
+
+    const currentConfirmedKey = `${currentUser.uid}:${docId}`;
+    if (record.completedStagesCount >= 4 && confirmedCompletedSessions.has(currentConfirmedKey)) {
+      return { synced: true };
+    }
+
+    try {
+      await currentUser.getIdToken();
+    } catch (tokenErr) {
+      console.warn('Firebase Auth getIdToken warning before sync:', tokenErr);
     }
 
     const path = `${COLLECTION_SESSIONS}/${docId}`;
@@ -748,6 +767,24 @@ export async function syncStudentSessionToCloud(
     try {
       existingSnap = await getDoc(docRef);
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
+      if (
+        rawErr.includes('permission-denied') ||
+        rawErr.includes('Missing or insufficient permissions')
+      ) {
+        const authModeLabel = currentUser.isAnonymous ? 'Anonymous' : 'Google';
+        console.error('Firestore Get Existing Session Rejected:', {
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          operationType: 'get',
+          classCode,
+          authMode: authModeLabel,
+          serverError: rawErr,
+        });
+        throw new Error(
+          `[DIAG_CREATE:ไม่สามารถตรวจเอกสารเดิมในฐานข้อมูลกลางได้ (get ถูกปฏิเสธ) · Auth=${authModeLabel} · sessionId อาจถูกบันทึกไว้ด้วยบัญชี/รหัสผู้เล่นอื่นก่อนหน้านี้ หรือ Rules ปฏิเสธการอ่านบน ${firebaseProjectId}/${firestoreDatabaseId}]`
+        );
+      }
       handleFirestoreError(err, OperationType.GET, path);
     }
 
@@ -798,12 +835,23 @@ export async function syncStudentSessionToCloud(
         };
       }
 
+      const latestUser = auth.currentUser;
+      if (!latestUser?.uid || latestUser.uid !== payload.ownerUid) {
+        return {
+          synced: false,
+          reason: 'รหัสผู้เล่น Firebase Auth เปลี่ยนแปลงระหว่างกำลังส่งข้อมูล กรุณาลองซิงก์อีกครั้ง',
+        };
+      }
+
       try {
         await setDoc(docRef, {
           ...payload,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        if (payload.completedStagesCount >= 4) {
+          confirmedCompletedSessions.add(currentConfirmedKey);
+        }
         return { synced: true };
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
@@ -836,6 +884,7 @@ export async function syncStudentSessionToCloud(
       return { synced: false, reason: 'บันทึกนี้เป็นของผู้ใช้อื่น ไม่สามารถแก้ไขได้' };
     }
     if (typeof prev.completedStagesCount === 'number' && prev.completedStagesCount >= 4) {
+      confirmedCompletedSessions.add(currentConfirmedKey);
       return { synced: true };
     }
 
@@ -877,6 +926,14 @@ export async function syncStudentSessionToCloud(
       maxAllowed
     );
 
+    const latestUserForUpdate = auth.currentUser;
+    if (!latestUserForUpdate?.uid || latestUserForUpdate.uid !== currentUser.uid) {
+      return {
+        synced: false,
+        reason: 'รหัสผู้เล่น Firebase Auth เปลี่ยนแปลงระหว่างอัปเดตข้อมูล กรุณาลองซิงก์อีกครั้ง',
+      };
+    }
+
     try {
       await updateDoc(docRef, {
         studentName: payload.studentName,
@@ -895,6 +952,9 @@ export async function syncStudentSessionToCloud(
         stageDetails: mergedStages,
         updatedAt: serverTimestamp(),
       });
+      if (mergedCompletedCount >= 4) {
+        confirmedCompletedSessions.add(currentConfirmedKey);
+      }
       return { synced: true };
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -912,6 +972,64 @@ export async function syncStudentSessionToCloud(
       inFlightSessionSyncs.delete(docId);
     }
   }
+}
+
+export async function syncAllLocalRecordsToCloud(
+  records: StudentPlayRecord[],
+  user: User,
+  fallbackClassCode?: string
+): Promise<{
+  syncedCount: number;
+  failedCount: number;
+  lastSyncedClassCode?: string;
+  lastErrorReason?: string;
+}> {
+  const normalizedFallback =
+    fallbackClassCode && isValidClassCodeFormat(fallbackClassCode)
+      ? normalizeClassCode(fallbackClassCode)
+      : '';
+
+  let syncedCount = 0;
+  let failedCount = 0;
+  let lastSyncedClassCode: string | undefined;
+  let lastErrorReason: string | undefined;
+
+  for (const rec of records) {
+    if (rec.isLegacyRecord) continue;
+    const hasPassedStage =
+      rec.completedStagesCount > 0 ||
+      ([1, 2, 3, 4] as MissionId[]).some((sid) => Boolean(rec.stageDetails?.[sid]?.passed));
+    if (!hasPassedStage) continue;
+
+    const effectiveClassCode = isValidClassCodeFormat(rec.classCode)
+      ? normalizeClassCode(rec.classCode ?? '')
+      : normalizedFallback;
+    if (!effectiveClassCode) continue;
+
+    const recordToSync: StudentPlayRecord =
+      rec.classCode === effectiveClassCode ? rec : { ...rec, classCode: effectiveClassCode };
+
+    try {
+      const res = await syncStudentSessionToCloud(recordToSync, user);
+      if (res.synced) {
+        syncedCount += 1;
+        lastSyncedClassCode = effectiveClassCode;
+      } else if (res.reason) {
+        failedCount += 1;
+        lastErrorReason = res.reason;
+      }
+    } catch (err) {
+      failedCount += 1;
+      lastErrorReason = formatCloudSyncError(err);
+    }
+  }
+
+  return {
+    syncedCount,
+    failedCount,
+    lastSyncedClassCode,
+    lastErrorReason,
+  };
 }
 
 function docDataToStudentRecord(id: string, data: Record<string, unknown>): StudentPlayRecord {

@@ -88,12 +88,21 @@ export async function signInWithGoogle(): Promise<User> {
   return cred.user;
 }
 
+let pendingAnonAuth: Promise<User> | null = null;
+
 export async function ensureStudentAnonymousAuth(): Promise<User> {
+  await auth.authStateReady();
   if (auth.currentUser) {
     return auth.currentUser;
   }
-  const cred = await signInAnonymously(auth);
-  return cred.user;
+  if (!pendingAnonAuth) {
+    pendingAnonAuth = signInAnonymously(auth)
+      .then((cred) => cred.user)
+      .finally(() => {
+        pendingAnonAuth = null;
+      });
+  }
+  return pendingAnonAuth;
 }
 
 export async function signOutFirebase(): Promise<void> {
