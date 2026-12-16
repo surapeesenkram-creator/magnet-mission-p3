@@ -14,6 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
   ensureStudentAnonymousAuth,
   firebaseProjectId,
@@ -60,10 +61,29 @@ function sanitizeSessionId(rawId: string): string {
   return cleaned && SAFE_ID_REGEX.test(cleaned) ? cleaned : `sess-${Date.now()}`;
 }
 
+const inFlightSessionSyncs = new Map<
+  string,
+  Promise<{ synced: boolean; reason?: string }>
+>();
+
+function toValidIsoTimestamp(raw: unknown, fallbackIso: string): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 10) {
+      const parsed = new Date(trimmed);
+      if (!Number.isNaN(parsed.getTime())) {
+        return trimmed.slice(0, 40);
+      }
+    }
+  }
+  return fallbackIso;
+}
+
 function sanitizeStageDetails(
   details: Partial<Record<MissionId, StageAttemptDetail>>
 ): Record<string, StageAttemptDetail> {
   const out: Record<string, StageAttemptDetail> = {};
+  const fallbackIso = new Date().toISOString();
   ([1, 2, 3, 4] as MissionId[]).forEach((sid) => {
     const d = details[sid];
     if (!d || !d.passed) return;
@@ -72,10 +92,7 @@ function sanitizeStageDetails(
     const wrong = total - correct;
     const stars = correct >= 3 ? 3 : correct >= 2 ? 2 : 1;
     const score = correct * 100 + stars * 50;
-    const completedAt =
-      typeof d.completedAt === 'string' && d.completedAt.length >= 10
-        ? d.completedAt.slice(0, 40)
-        : new Date().toISOString();
+    const completedAt = toValidIsoTimestamp(d.completedAt, fallbackIso);
     out[String(sid)] = {
       stageId: sid,
       score,
@@ -95,16 +112,19 @@ function buildValidatedPayload(
   ownerUid: string,
   classCode: string
 ) {
+  const rawName = typeof record.studentName === 'string' ? record.studentName : '';
   const studentName =
-    (record.studentName || 'นักเรียนไม่ระบุชื่อ').trim().slice(0, 60) ||
+    (rawName || 'นักเรียนไม่ระบุชื่อ').trim().slice(0, 60) ||
     'นักเรียนไม่ระบุชื่อ';
-  const playedAt =
-    typeof record.playedAt === 'string' && record.playedAt.length >= 10
-      ? record.playedAt.slice(0, 40)
-      : new Date().toISOString();
-  const dateKey = DATE_KEY_REGEX.test(record.dateKey)
-    ? record.dateKey
-    : getLocalDateKey(new Date(playedAt));
+  const fallbackIso = new Date().toISOString();
+  const playedAt = toValidIsoTimestamp(record.playedAt, fallbackIso);
+  const rawDateKey = typeof record.dateKey === 'string' ? record.dateKey.trim() : '';
+  const computedDateKey = getLocalDateKey(new Date(playedAt));
+  const dateKey = DATE_KEY_REGEX.test(rawDateKey)
+    ? rawDateKey
+    : DATE_KEY_REGEX.test(computedDateKey)
+      ? computedDateKey
+      : getLocalDateKey(new Date());
 
   const stageDetails = sanitizeStageDetails(record.stageDetails ?? {});
   let stageScoreSum = 0;
@@ -152,8 +172,382 @@ function buildValidatedPayload(
   };
 }
 
+type StudentSessionPayload = ReturnType<typeof buildValidatedPayload>;
+
+const REQUIRED_SESSION_FIELDS = [
+  'ownerUid',
+  'classCode',
+  'studentName',
+  'dateKey',
+  'playedAt',
+  'totalScore',
+  'totalStars',
+  'totalCorrect',
+  'totalWrong',
+  'totalQuestions',
+  'accuracyPercent',
+  'discoveredCount',
+  'completedStagesCount',
+  'isLegacyRecord',
+  'stageDetails',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+function diagnoseCreatePayload(
+  docId: string,
+  payload: StudentSessionPayload,
+  activeUser: User,
+  classroomState: { exists: boolean; active: boolean }
+): {
+  valid: boolean;
+  passedChecks: string[];
+  failedChecks: string[];
+  checkResults: Record<string, 'PASS' | 'FAIL'>;
+  checks: Record<string, boolean | string | number>;
+} {
+  const firestoreRuleSessionFields = [
+    'ownerUid',
+    'classCode',
+    'studentName',
+    'dateKey',
+    'playedAt',
+    'totalScore',
+    'totalStars',
+    'totalCorrect',
+    'totalWrong',
+    'totalQuestions',
+    'accuracyPercent',
+    'discoveredCount',
+    'completedStagesCount',
+    'isLegacyRecord',
+    'stageDetails',
+    'createdAt',
+    'updatedAt',
+  ] as const;
+
+  const expectedStageKeys = ['1', '2', '3', '4'] as const;
+  const requiredStageFields = [
+    'stageId',
+    'score',
+    'correct',
+    'wrong',
+    'total',
+    'stars',
+    'passed',
+    'completedAt',
+  ] as const;
+
+  const authMode = activeUser.isAnonymous ? 'anonymous' : 'google';
+  const currentAuthUid = auth.currentUser?.uid ?? '';
+  const uidMatchesAuth = Boolean(currentAuthUid && currentAuthUid === payload.ownerUid);
+  const sessionIdValid =
+    typeof docId === 'string' &&
+    docId.length >= 1 &&
+    docId.length <= 128 &&
+    SAFE_ID_REGEX.test(docId);
+  const ownerUidValid =
+    typeof payload.ownerUid === 'string' &&
+    payload.ownerUid.length >= 1 &&
+    payload.ownerUid.length <= 128 &&
+    SAFE_ID_REGEX.test(payload.ownerUid);
+  const classCodeValid =
+    typeof payload.classCode === 'string' &&
+    payload.classCode.length >= 3 &&
+    payload.classCode.length <= 20 &&
+    CLASS_CODE_REGEX.test(payload.classCode);
+  const studentNameValid =
+    typeof payload.studentName === 'string' &&
+    payload.studentName.length >= 1 &&
+    payload.studentName.length <= 60;
+  const dateKeyValid =
+    typeof payload.dateKey === 'string' &&
+    payload.dateKey.length === 10 &&
+    DATE_KEY_REGEX.test(payload.dateKey);
+  const playedAtValid =
+    typeof payload.playedAt === 'string' &&
+    payload.playedAt.length >= 10 &&
+    payload.playedAt.length <= 40 &&
+    !Number.isNaN(Date.parse(payload.playedAt));
+  const discoveredCountValid =
+    Number.isInteger(payload.discoveredCount) &&
+    payload.discoveredCount >= 0 &&
+    payload.discoveredCount <= 8;
+  const isLegacyValid =
+    typeof payload.isLegacyRecord === 'boolean' && payload.isLegacyRecord === false;
+
+  const required17FieldsMatchRules =
+    REQUIRED_SESSION_FIELDS.length === 17 &&
+    firestoreRuleSessionFields.length === 17 &&
+    firestoreRuleSessionFields.every((f, idx) => REQUIRED_SESSION_FIELDS[idx] === f);
+
+  const payloadKeys = [...Object.keys(payload), 'createdAt', 'updatedAt'];
+  const payloadKeySet = new Set(payloadKeys);
+  const requiredFieldSet = new Set<string>(REQUIRED_SESSION_FIELDS);
+  const all17KeysHasAll = REQUIRED_SESSION_FIELDS.every((k) => payloadKeySet.has(k));
+  const all17KeysHasOnly =
+    payloadKeys.length === REQUIRED_SESSION_FIELDS.length &&
+    payloadKeySet.size === REQUIRED_SESSION_FIELDS.length &&
+    payloadKeys.every((k) => requiredFieldSet.has(k));
+  const all17KeysExact = required17FieldsMatchRules && all17KeysHasAll && all17KeysHasOnly;
+
+  const stageDetailsIsMap =
+    typeof payload.stageDetails === 'object' &&
+    payload.stageDetails !== null &&
+    !Array.isArray(payload.stageDetails);
+  const stageKeys = stageDetailsIsMap ? Object.keys(payload.stageDetails) : [];
+  const stageDetailsHasOnly1To4 =
+    stageDetailsIsMap &&
+    stageKeys.every((k) =>
+      expectedStageKeys.includes(k as (typeof expectedStageKeys)[number])
+    );
+  const stageDetailsAll4Completed =
+    stageDetailsIsMap && expectedStageKeys.every((k) => stageKeys.includes(k));
+  const stageDetailsNonEmpty = stageDetailsIsMap && stageKeys.length > 0;
+
+  let stageDetailFieldsExact = stageDetailsIsMap && stageDetailsHasOnly1To4;
+  let stageCompletedAtValid = stageDetailsIsMap;
+  let stageEntriesFormulaValid = stageDetailsIsMap && stageDetailsHasOnly1To4;
+  const stageValidMap: Record<'1' | '2' | '3' | '4', boolean> = {
+    '1': false,
+    '2': false,
+    '3': false,
+    '4': false,
+  };
+
+  let sumScore = 0;
+  let sumStars = 0;
+  let sumCorrect = 0;
+  let sumWrong = 0;
+  let sumTotal = 0;
+  let sumPassed = 0;
+
+  if (stageDetailsIsMap) {
+    for (const k of expectedStageKeys) {
+      if (!Object.prototype.hasOwnProperty.call(payload.stageDetails, k)) {
+        // Matches firestore.rules: !('k' in m) || isValidStageDetail(m['k'], k)
+        stageValidMap[k] = true;
+        continue;
+      }
+
+      const d = payload.stageDetails[k];
+      const isObj = typeof d === 'object' && d !== null && !Array.isArray(d);
+      if (!isObj) {
+        stageDetailFieldsExact = false;
+        stageCompletedAtValid = false;
+        stageEntriesFormulaValid = false;
+        continue;
+      }
+
+      const dRecord = d as unknown as Record<string, unknown>;
+      const entryKeys = Object.keys(dRecord);
+      const entryKeySet = new Set(entryKeys);
+      const hasAll8 = requiredStageFields.every((f) => entryKeySet.has(f));
+      const hasOnly8 =
+        entryKeys.length === requiredStageFields.length &&
+        entryKeys.every((f) =>
+          requiredStageFields.includes(f as (typeof requiredStageFields)[number])
+        );
+      if (!hasAll8 || !hasOnly8) {
+        stageDetailFieldsExact = false;
+      }
+
+      const stageIdValid = Number.isInteger(d.stageId) && d.stageId === Number(k);
+      const totalValid = Number.isInteger(d.total) && d.total === 3;
+      const c = d.correct;
+      const w = d.wrong;
+      const s = d.score;
+      const correctValid = typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 3;
+      const wrongValid = typeof w === 'number' && Number.isInteger(w) && w >= 0 && w <= 3;
+      const sumCWValid =
+        typeof c === 'number' && typeof w === 'number' && c + w === d.total;
+      const expectedStars = typeof c === 'number' ? (c >= 3 ? 3 : c >= 2 ? 2 : 1) : -1;
+      const starsValid = Number.isInteger(d.stars) && d.stars === expectedStars;
+      const scoreValid =
+        typeof c === 'number' &&
+        typeof s === 'number' &&
+        Number.isInteger(s) &&
+        s === c * 100 + d.stars * 50;
+      const passedValid = typeof d.passed === 'boolean' && d.passed === true;
+      const completedAtFormatValid =
+        typeof d.completedAt === 'string' &&
+        d.completedAt.length >= 10 &&
+        d.completedAt.length <= 40;
+      const completedAtRealDateValid =
+        completedAtFormatValid && !Number.isNaN(Date.parse(d.completedAt));
+
+      if (!completedAtRealDateValid) {
+        stageCompletedAtValid = false;
+      }
+
+      const entryFormulaOk =
+        stageIdValid &&
+        totalValid &&
+        correctValid &&
+        wrongValid &&
+        sumCWValid &&
+        starsValid &&
+        scoreValid &&
+        passedValid;
+      if (!entryFormulaOk) {
+        stageEntriesFormulaValid = false;
+      }
+
+      stageValidMap[k] = hasAll8 && hasOnly8 && entryFormulaOk && completedAtRealDateValid;
+
+      if (typeof s === 'number') sumScore += s;
+      if (typeof d.stars === 'number') sumStars += d.stars;
+      if (typeof c === 'number') sumCorrect += c;
+      if (typeof w === 'number') sumWrong += w;
+      if (typeof d.total === 'number') sumTotal += d.total;
+      if (d.passed === true) sumPassed += 1;
+    }
+  }
+
+  const stageDetailsValid =
+    stageDetailsIsMap &&
+    stageDetailsNonEmpty &&
+    stageDetailsHasOnly1To4 &&
+    stageDetailFieldsExact &&
+    stageEntriesFormulaValid &&
+    stageCompletedAtValid;
+
+  const totalStarsValid =
+    Number.isInteger(payload.totalStars) && payload.totalStars === sumStars;
+  const totalCorrectValid =
+    Number.isInteger(payload.totalCorrect) && payload.totalCorrect === sumCorrect;
+  const totalWrongValid =
+    Number.isInteger(payload.totalWrong) && payload.totalWrong === sumWrong;
+  const totalQuestionsValid =
+    Number.isInteger(payload.totalQuestions) && payload.totalQuestions === sumTotal;
+  const completedStagesCountValid =
+    Number.isInteger(payload.completedStagesCount) &&
+    payload.completedStagesCount === sumPassed;
+  const sumsMatch =
+    totalStarsValid &&
+    totalCorrectValid &&
+    totalWrongValid &&
+    totalQuestionsValid &&
+    completedStagesCountValid;
+
+  const minScore = sumScore + payload.discoveredCount * 50;
+  const totalScoreValid =
+    Number.isInteger(payload.totalScore) &&
+    payload.totalScore >= minScore &&
+    payload.totalScore <= minScore + 200 &&
+    payload.totalScore <= 2400;
+
+  const accuracyValid =
+    (payload.totalQuestions === 0 && payload.accuracyPercent === null) ||
+    (payload.totalQuestions > 0 &&
+      typeof payload.accuracyPercent === 'number' &&
+      payload.accuracyPercent >= 0 &&
+      payload.accuracyPercent <= 100 &&
+      Math.abs(
+        payload.accuracyPercent - (payload.totalCorrect * 100) / payload.totalQuestions
+      ) <= 0.2);
+
+  const orderedChecks: Array<[string, boolean]> = [
+    ['ownerUid==auth.currentUser.uid', uidMatchesAuth],
+    ['isValidId(sessionId)', sessionIdValid],
+    ['isValidId(ownerUid)', ownerUidValid],
+    ['isValidClassCode', classCodeValid],
+    ['classroomExists', classroomState.exists],
+    ['classroomActive', classroomState.active],
+    ['REQUIRED_SESSION_FIELDS==17RuleFields', required17FieldsMatchRules],
+    ['hasAll17SessionFields', all17KeysHasAll],
+    ['hasOnly17SessionFields', all17KeysHasOnly],
+    ['studentName(1..60)', studentNameValid],
+    ['dateKey(YYYY-MM-DD)', dateKeyValid],
+    ['playedAt(validDate 10..40)', playedAtValid],
+    ['discoveredCount(0..8)', discoveredCountValid],
+    ['isLegacyRecord==false', isLegacyValid],
+    ['stageDetailsNonEmpty', stageDetailsNonEmpty],
+    ['stageDetailsHasOnly1To4', stageDetailsHasOnly1To4],
+    ['stageDetailFieldsExact(8Keys)', stageDetailFieldsExact],
+    ['stageEntriesFormulaValid', stageEntriesFormulaValid],
+    ['stageCompletedAtValidDate', stageCompletedAtValid],
+    ['stage1Valid', stageValidMap['1']],
+    ['stage2Valid', stageValidMap['2']],
+    ['stage3Valid', stageValidMap['3']],
+    ['stage4Valid', stageValidMap['4']],
+    ['totalStars==sumStageStars', totalStarsValid],
+    ['totalCorrect==sumStageCorrect', totalCorrectValid],
+    ['totalWrong==sumStageWrong', totalWrongValid],
+    ['totalQuestions==sumStageTotal', totalQuestionsValid],
+    ['completedStagesCount==sumStagePassed', completedStagesCountValid],
+    ['totalScoreRange(<=2400)', totalScoreValid],
+    ['isValidAccuracy', accuracyValid],
+  ];
+
+  const passedChecks: string[] = [];
+  const failedChecks: string[] = [];
+  const checkResults: Record<string, 'PASS' | 'FAIL'> = {};
+
+  for (const [label, ok] of orderedChecks) {
+    checkResults[label] = ok ? 'PASS' : 'FAIL';
+    if (ok) {
+      passedChecks.push(label);
+    } else {
+      failedChecks.push(label);
+    }
+  }
+
+  return {
+    valid: failedChecks.length === 0,
+    passedChecks,
+    failedChecks,
+    checkResults,
+    checks: {
+      authMode,
+      emailVerified: Boolean(activeUser.emailVerified),
+      uidMatchesAuth,
+      sessionIdValid,
+      ownerUidValid,
+      classCodeValid,
+      classroomExists: classroomState.exists,
+      classroomActive: classroomState.active,
+      required17FieldsMatchRules,
+      all17KeysHasAll,
+      all17KeysHasOnly,
+      all17KeysExact,
+      studentNameValid,
+      dateKeyValid,
+      playedAtValid,
+      discoveredCountValid,
+      isLegacyValid,
+      stageDetailsHasOnly1To4,
+      stageDetailsAll4Completed,
+      stageDetailsNonEmpty,
+      stageDetailFieldsExact,
+      stageEntriesFormulaValid,
+      stageCompletedAtValid,
+      stageDetailsValid,
+      stage1Valid: stageValidMap['1'],
+      stage2Valid: stageValidMap['2'],
+      stage3Valid: stageValidMap['3'],
+      stage4Valid: stageValidMap['4'],
+      totalStarsValid,
+      totalCorrectValid,
+      totalWrongValid,
+      totalQuestionsValid,
+      completedStagesCountValid,
+      sumsMatch,
+      totalScoreValid,
+      accuracyValid,
+      stageCount: stageKeys.length,
+    },
+  };
+}
+
 export function formatCloudSyncError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('[DIAG_CREATE:')) {
+    const match = raw.match(/\[DIAG_CREATE:([^\]]+)\]/);
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
   if (
     raw.includes('operation-not-allowed') ||
     raw.includes('admin-restricted-operation')
@@ -167,7 +561,7 @@ export function formatCloudSyncError(err: unknown): string {
     raw.includes('permission-denied') ||
     raw.includes('Missing or insufficient permissions')
   ) {
-    return 'สิทธิ์การเข้าถึงถูกจำกัดตาม Security Rules (กรุณาตรวจสอบรหัสห้องเรียน หรือให้ครูตรวจสถานะกฎความปลอดภัยล่าสุด)';
+    return `สิทธิ์การเข้าถึงถูกจำกัดตาม Security Rules (${firebaseProjectId}/${firestoreDatabaseId}) กรุณาตรวจสอบรหัสห้องเรียน หรือให้ครูตรวจสถานะ Published Rules`;
   }
   if (
     raw.includes('popup-closed-by-user') ||
@@ -322,8 +716,9 @@ export async function syncStudentSessionToCloud(
   record: StudentPlayRecord,
   user: User
 ): Promise<{ synced: boolean; reason?: string }> {
-  if (!user.uid) {
-    return { synced: false, reason: 'ยังไม่มีรหัสผู้เล่น Firebase Auth' };
+  const activeUser = auth.currentUser ?? user;
+  if (!activeUser?.uid) {
+    return { synced: false, reason: 'ยังไม่มีรหัสผู้เล่น Firebase Auth (isSignedIn = false)' };
   }
   if (record.isLegacyRecord) {
     return { synced: false, reason: 'ข้อมูลชุดเก่าจะถูกเก็บรักษาใน LocalStorage ของเครื่อง' };
@@ -337,98 +732,185 @@ export async function syncStudentSessionToCloud(
   }
 
   const docId = sanitizeSessionId(record.id);
-  const path = `${COLLECTION_SESSIONS}/${docId}`;
-  const docRef = doc(db, COLLECTION_SESSIONS, docId);
-  const payload = buildValidatedPayload(record, user.uid, classCode);
+  const previousSync = inFlightSessionSyncs.get(docId);
 
-  let existingSnap;
-  try {
-    existingSnap = await getDoc(docRef);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
+  const runSync = async (): Promise<{ synced: boolean; reason?: string }> => {
+    const currentUser = auth.currentUser ?? activeUser;
+    if (!currentUser?.uid) {
+      return { synced: false, reason: 'สถานะการเข้าสู่ระบบหลุดก่อนส่งข้อมูล (isSignedIn = false)' };
+    }
 
-  if (!existingSnap.exists()) {
+    const path = `${COLLECTION_SESSIONS}/${docId}`;
+    const docRef = doc(db, COLLECTION_SESSIONS, docId);
+    const payload = buildValidatedPayload(record, currentUser.uid, classCode);
+
+    let existingSnap;
     try {
-      await setDoc(docRef, {
-        ...payload,
-        createdAt: serverTimestamp(),
+      existingSnap = await getDoc(docRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+
+    if (!existingSnap.exists()) {
+      let roomSnap;
+      try {
+        roomSnap = await getDoc(doc(db, COLLECTION_CLASSROOMS, classCode));
+      } catch (err) {
+        const msg = `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${classCode}" (${firebaseProjectId}/${firestoreDatabaseId}) ก่อนสร้างบันทึกได้`;
+        console.warn('Firestore Pre-flight Classroom Check Failed:', {
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          authMode: currentUser.isAnonymous ? 'anonymous' : 'google',
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        return { synced: false, reason: msg };
+      }
+
+      if (!roomSnap.exists()) {
+        return {
+          synced: false,
+          reason: `ไม่พบเอกสาร classrooms/${classCode} ใน ${firebaseProjectId}/${firestoreDatabaseId} (ไม่ผ่าน isActiveClassroom)`,
+        };
+      }
+      if (roomSnap.data().active !== true) {
+        return {
+          synced: false,
+          reason: `ห้องเรียน ${classCode} ปิดรับคะแนนชั่วคราว (active !== true ไม่ผ่าน isActiveClassroom)`,
+        };
+      }
+
+      const diag = diagnoseCreatePayload(docId, payload, currentUser, {
+        exists: true,
+        active: true,
+      });
+      if (!diag.valid) {
+        console.warn('Firestore Create Pre-flight Validation Failed:', {
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          failedChecks: diag.failedChecks,
+          checks: diag.checks,
+        });
+        return {
+          synced: false,
+          reason: `ข้อมูลไม่ผ่านเงื่อนไขก่อนส่ง (${diag.failedChecks.join(', ')})`,
+        };
+      }
+
+      try {
+        await setDoc(docRef, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return { synced: true };
+      } catch (err) {
+        const rawErr = err instanceof Error ? err.message : String(err);
+        const authModeLabel = currentUser.isAnonymous ? 'Anonymous' : 'Google';
+        console.error('Firestore Create Rejected (Privacy-Safe Diagnostics):', {
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          operationType: 'create',
+          classCode,
+          authMode: authModeLabel,
+          allClientRuleChecksPassed: diag.valid,
+          checks: diag.checks,
+          serverError: rawErr,
+        });
+        if (
+          rawErr.includes('permission-denied') ||
+          rawErr.includes('Missing or insufficient permissions')
+        ) {
+          throw new Error(
+            `[DIAG_CREATE:สร้างบันทึกไม่สำเร็จ (create ถูกปฏิเสธ) · Auth=${authModeLabel} · ห้อง=${classCode} (active=true) · ตรวจเงื่อนไข 17 ฟิลด์และ serverTimestamp ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}]`
+          );
+        }
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+
+    const prev = existingSnap.data();
+    // Never overwrite another player's UID record or frozen 4/4 completed record
+    if (prev.ownerUid !== currentUser.uid) {
+      return { synced: false, reason: 'บันทึกนี้เป็นของผู้ใช้อื่น ไม่สามารถแก้ไขได้' };
+    }
+    if (typeof prev.completedStagesCount === 'number' && prev.completedStagesCount >= 4) {
+      return { synced: true };
+    }
+
+    // Keep already-saved stage entries immutable to satisfy stagesNotTampered rule
+    const prevStages = (prev.stageDetails ?? {}) as Record<string, StageAttemptDetail>;
+    const mergedStages: Record<string, StageAttemptDetail> = {
+      ...payload.stageDetails,
+      ...prevStages,
+    };
+
+    let mergedStageScoreSum = 0;
+    let mergedStars = 0;
+    let mergedCorrect = 0;
+    let mergedWrong = 0;
+    let mergedTotal = 0;
+    let mergedCompletedCount = 0;
+
+    for (const k of Object.keys(mergedStages)) {
+      const d = mergedStages[k];
+      if (!d) continue;
+      mergedStageScoreSum += d.score ?? 0;
+      mergedStars += d.stars;
+      mergedCorrect += d.correct ?? 0;
+      mergedWrong += d.wrong ?? 0;
+      mergedTotal += d.total;
+      if (d.passed) mergedCompletedCount += 1;
+    }
+
+    const discoveredCount = Math.max(
+      typeof prev.discoveredCount === 'number' ? prev.discoveredCount : 0,
+      payload.discoveredCount
+    );
+    const minAllowed = mergedStageScoreSum + discoveredCount * 50;
+    const maxAllowed = Math.min(2400, minAllowed + 200);
+    const prevScore = typeof prev.totalScore === 'number' ? prev.totalScore : 0;
+    const nextTotalScore = clampInt(
+      Math.max(prevScore, payload.totalScore),
+      minAllowed,
+      maxAllowed
+    );
+
+    try {
+      await updateDoc(docRef, {
+        studentName: payload.studentName,
+        dateKey: payload.dateKey,
+        playedAt: payload.playedAt,
+        totalScore: nextTotalScore,
+        totalStars: mergedStars,
+        totalCorrect: mergedCorrect,
+        totalWrong: mergedWrong,
+        totalQuestions: mergedTotal,
+        accuracyPercent:
+          mergedTotal > 0 ? Math.round((mergedCorrect / mergedTotal) * 1000) / 10 : null,
+        discoveredCount,
+        completedStagesCount: mergedCompletedCount,
+        isLegacyRecord: false,
+        stageDetails: mergedStages,
         updatedAt: serverTimestamp(),
       });
       return { synced: true };
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      handleFirestoreError(err, OperationType.UPDATE, path);
     }
-  }
-
-  const prev = existingSnap.data();
-  // Never overwrite another player's UID record or frozen 4/4 completed record
-  if (prev.ownerUid !== user.uid) {
-    return { synced: false, reason: 'บันทึกนี้เป็นของผู้ใช้อื่น ไม่สามารถแก้ไขได้' };
-  }
-  if (typeof prev.completedStagesCount === 'number' && prev.completedStagesCount >= 4) {
-    return { synced: true };
-  }
-
-  // Keep already-saved stage entries immutable to satisfy stagesNotTampered rule
-  const prevStages = (prev.stageDetails ?? {}) as Record<string, StageAttemptDetail>;
-  const mergedStages: Record<string, StageAttemptDetail> = {
-    ...payload.stageDetails,
-    ...prevStages,
   };
 
-  let mergedStageScoreSum = 0;
-  let mergedStars = 0;
-  let mergedCorrect = 0;
-  let mergedWrong = 0;
-  let mergedTotal = 0;
-  let mergedCompletedCount = 0;
-
-  for (const k of Object.keys(mergedStages)) {
-    const d = mergedStages[k];
-    if (!d) continue;
-    mergedStageScoreSum += d.score ?? 0;
-    mergedStars += d.stars;
-    mergedCorrect += d.correct ?? 0;
-    mergedWrong += d.wrong ?? 0;
-    mergedTotal += d.total;
-    if (d.passed) mergedCompletedCount += 1;
-  }
-
-  const discoveredCount = Math.max(
-    typeof prev.discoveredCount === 'number' ? prev.discoveredCount : 0,
-    payload.discoveredCount
+  const chained = (previousSync ? previousSync.catch(() => undefined) : Promise.resolve()).then(
+    runSync
   );
-  const minAllowed = mergedStageScoreSum + discoveredCount * 50;
-  const maxAllowed = Math.min(2400, minAllowed + 200);
-  const prevScore = typeof prev.totalScore === 'number' ? prev.totalScore : 0;
-  const nextTotalScore = clampInt(
-    Math.max(prevScore, payload.totalScore),
-    minAllowed,
-    maxAllowed
-  );
-
+  inFlightSessionSyncs.set(docId, chained);
   try {
-    await updateDoc(docRef, {
-      studentName: payload.studentName,
-      dateKey: payload.dateKey,
-      playedAt: payload.playedAt,
-      totalScore: nextTotalScore,
-      totalStars: mergedStars,
-      totalCorrect: mergedCorrect,
-      totalWrong: mergedWrong,
-      totalQuestions: mergedTotal,
-      accuracyPercent:
-        mergedTotal > 0 ? Math.round((mergedCorrect / mergedTotal) * 1000) / 10 : null,
-      discoveredCount,
-      completedStagesCount: mergedCompletedCount,
-      isLegacyRecord: false,
-      stageDetails: mergedStages,
-      updatedAt: serverTimestamp(),
-    });
-    return { synced: true };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+    return await chained;
+  } finally {
+    if (inFlightSessionSyncs.get(docId) === chained) {
+      inFlightSessionSyncs.delete(docId);
+    }
   }
 }
 
