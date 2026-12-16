@@ -130,6 +130,8 @@ export default function App() {
           const res = await syncStudentSessionToCloud(currentRecord, user);
           if (res.synced) {
             setCloudSyncStatus('ซิงก์คะแนนล่าสุดขึ้นฐานข้อมูลกลางแล้ว');
+          } else if (res.reason) {
+            setCloudSyncStatus(res.reason);
           }
         } catch (err) {
           setCloudSyncStatus(formatCloudSyncError(err));
@@ -145,8 +147,11 @@ export default function App() {
       const rec = recordsList.find((r) => r.id === sessionId);
       if (!rec || !isValidClassCodeFormat(rec.classCode) || rec.isLegacyRecord) return;
       try {
-        const user = firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
-        if (!firebaseUserRef.current) setFirebaseUser(user);
+        const user =
+          auth.currentUser ?? firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
+        if (!firebaseUserRef.current || firebaseUserRef.current.uid !== user.uid) {
+          setFirebaseUser(user);
+        }
         const res = await syncStudentSessionToCloud(rec, user);
         if (res.synced) {
           setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${rec.classCode} เรียบร้อยแล้ว`);
@@ -181,17 +186,25 @@ export default function App() {
         const activeRec = recs.find((r) => r.id === activeId);
         if (activeRec && !activeRec.isLegacyRecord) {
           const updatedRec: StudentPlayRecord = { ...activeRec, classCode: check.code };
-          const user = firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
+          const user =
+            auth.currentUser ?? firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
           setFirebaseUser(user);
-          await syncStudentSessionToCloud(updatedRec, user);
+          const res = await syncStudentSessionToCloud(updatedRec, user);
+          if (res.synced) {
+            setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${check.code} เรียบร้อยแล้ว`);
+          } else if (res.reason) {
+            setCloudSyncStatus(res.reason);
+          }
         }
       }
     } catch (err) {
+      const msg = formatCloudSyncError(err);
       setClassroomCheck({
         valid: false,
         code: normalized,
-        message: formatCloudSyncError(err),
+        message: msg,
       });
+      setCloudSyncStatus(msg);
     } finally {
       setCloudSyncBusy(false);
     }
@@ -202,15 +215,7 @@ export default function App() {
     setCloudSyncStatus(null);
     try {
       const user = await signInWithGoogle();
-      const activeId = saveDataRef.current.activeSessionId;
-      const currentRecord = loadTeacherRecords().find((r) => r.id === activeId);
-      if (
-        currentRecord &&
-        isValidClassCodeFormat(currentRecord.classCode) &&
-        !currentRecord.isLegacyRecord
-      ) {
-        await syncStudentSessionToCloud(currentRecord, user);
-      }
+      setFirebaseUser(user);
       setCloudSyncStatus('เข้าสู่ระบบ Google สำเร็จ');
     } catch (err) {
       setCloudSyncStatus(formatCloudSyncError(err));
