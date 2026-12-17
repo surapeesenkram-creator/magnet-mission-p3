@@ -47,6 +47,8 @@ interface TeacherDashboardProps {
   firebaseUser: User | null;
   cloudSyncBusy: boolean;
   cloudSyncRevision?: number;
+  cloudSyncStatus?: string | null;
+  onSyncLocalToCloud?: () => Promise<void> | void;
   onSignInCloud: () => void;
   onSignOutCloud: () => void;
   onClose: () => void;
@@ -67,6 +69,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   firebaseUser,
   cloudSyncBusy,
   cloudSyncRevision = 0,
+  cloudSyncStatus = null,
+  onSyncLocalToCloud,
   onSignInCloud,
   onSignOutCloud,
   onClose,
@@ -135,6 +139,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setCloudLoading(false);
     }
   }, [firebaseUser]);
+
+  const handleManualRefreshAndPush = useCallback(async () => {
+    if (onSyncLocalToCloud) {
+      try {
+        await onSyncLocalToCloud();
+      } catch {
+        // Error surfaced via cloudSyncStatus
+      }
+    }
+    await refreshCloudRecords();
+  }, [onSyncLocalToCloud, refreshCloudRecords]);
 
   useEffect(() => {
     void refreshCloudRecords();
@@ -475,7 +490,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <button
                   type="button"
                   disabled={cloudLoading}
-                  onClick={() => void refreshCloudRecords()}
+                  onClick={() => void handleManualRefreshAndPush()}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RefreshCw className={`w-4 h-4 ${cloudLoading ? 'animate-spin' : ''}`} />
@@ -523,19 +538,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           </div>
         </div>
 
-        {cloudError && (
+        {(cloudError || cloudSyncStatus) && (
           <div className="max-w-[1360px] mx-auto mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs text-blue-900">
             <div className="flex items-center gap-2">
               <Cloud className="w-4 h-4 text-blue-600 shrink-0" />
-              <span>{cloudError}</span>
+              <span>{cloudError || cloudSyncStatus}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setCloudError(null)}
-              className="text-blue-700 hover:text-blue-950 font-medium cursor-pointer"
-            >
-              ปิด
-            </button>
+            {cloudError && (
+              <button
+                type="button"
+                onClick={() => setCloudError(null)}
+                className="text-blue-700 hover:text-blue-950 font-medium cursor-pointer"
+              >
+                ปิด
+              </button>
+            )}
           </div>
         )}
 
@@ -753,15 +770,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              disabled={cloudSyncBusy}
-              onClick={onSignInCloud}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-700 hover:bg-blue-800 text-white whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LogIn className="w-4 h-4" />
-              เข้าสู่ระบบครู (Google)
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onSyncLocalToCloud && liveRecords.some((r) => !r.isLegacyRecord && r.completedStagesCount > 0) && (
+                <button
+                  type="button"
+                  disabled={cloudLoading || cloudSyncBusy}
+                  onClick={() => void handleManualRefreshAndPush()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-amber-400 bg-white hover:bg-amber-100 text-amber-950 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${cloudLoading ? 'animate-spin' : ''}`} />
+                  ส่งคะแนนในเครื่องขึ้นฐานข้อมูลกลาง
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={cloudSyncBusy}
+                onClick={onSignInCloud}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-700 hover:bg-blue-800 text-white whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogIn className="w-4 h-4" />
+                เข้าสู่ระบบครู (Google)
+              </button>
+            </div>
           </section>
         )}
 

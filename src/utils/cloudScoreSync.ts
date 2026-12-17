@@ -2,6 +2,8 @@ import { User } from 'firebase/auth';
 import {
   collection,
   doc,
+  DocumentData,
+  DocumentSnapshot,
   getDoc,
   getDocs,
   limit,
@@ -549,31 +551,60 @@ export function formatCloudSyncError(err: unknown): string {
       return match[1];
     }
   }
+
+  let parsedError = raw;
+  let parsedOp = '';
+  let parsedPath = '';
+  if (raw.trim().startsWith('{')) {
+    try {
+      const info = JSON.parse(raw) as {
+        error?: unknown;
+        operationType?: unknown;
+        path?: unknown;
+      };
+      if (typeof info.error === 'string' && info.error) parsedError = info.error;
+      if (typeof info.operationType === 'string') parsedOp = info.operationType;
+      if (typeof info.path === 'string') parsedPath = info.path;
+    } catch {
+      // Keep raw message
+    }
+  }
+
   if (
-    raw.includes('operation-not-allowed') ||
-    raw.includes('admin-restricted-operation')
+    parsedError.includes('operation-not-allowed') ||
+    parsedError.includes('admin-restricted-operation')
   ) {
     return 'กรุณาให้ครูเปิดใช้งาน Anonymous Sign-In ใน Firebase Console → Authentication → Sign-in method (ฟรีบน Spark Plan) ก่อนส่งคะแนนโดยไม่ใช้อีเมล';
   }
-  if (raw.includes('Quota exceeded')) {
+  if (parsedError.includes('Quota exceeded')) {
     return `ใช้งานเกินโควตาฟรีรายวันของ Firebase Spark Plan (รีเซ็ตอัตโนมัติวันถัดไปโดยไม่เสียค่าใช้จ่าย) — ข้อมูลถูกสำรองไว้ในเครื่องเรียบร้อยแล้ว (${firebaseProjectId}/${firestoreDatabaseId})`;
   }
   if (
-    raw.includes('permission-denied') ||
-    raw.includes('Missing or insufficient permissions')
+    parsedError.includes('permission-denied') ||
+    parsedError.includes('Missing or insufficient permissions')
   ) {
-    return `สิทธิ์การเข้าถึงถูกจำกัดตาม Security Rules (${firebaseProjectId}/${firestoreDatabaseId}) กรุณาตรวจสอบรหัสห้องเรียน หรือให้ครูตรวจสถานะ Published Rules`;
+    const opSuffix = parsedOp ? ` [${parsedOp}${parsedPath ? ` ${parsedPath}` : ''}]` : '';
+    return `สิทธิ์การเข้าถึงถูกจำกัดตาม Security Rules${opSuffix} (${firebaseProjectId}/${firestoreDatabaseId}) กรุณาตรวจสอบรหัสห้องเรียน หรือให้ครูตรวจสถานะ Published Rules`;
   }
   if (
-    raw.includes('popup-closed-by-user') ||
-    raw.includes('cancelled-popup-request')
+    parsedError.includes('unauthenticated') ||
+    parsedError.includes('app-check') ||
+    parsedError.includes('AppCheck')
+  ) {
+    return `การยืนยันตัวตนหรือ App Check ไม่ผ่าน (${parsedError.slice(0, 120)}) — กรุณาตรวจสอบ Firebase Auth / App Check บน ${firebaseProjectId}`;
+  }
+  if (
+    parsedError.includes('popup-closed-by-user') ||
+    parsedError.includes('cancelled-popup-request')
   ) {
     return 'ยกเลิกการเข้าสู่ระบบ Google แล้ว (ข้อมูลยังคงบันทึกในเครื่องตามปกติ)';
   }
-  if (raw.includes('popup-blocked')) {
+  if (parsedError.includes('popup-blocked')) {
     return 'หน้าต่างเข้าสู่ระบบ Google ถูกเบราว์เซอร์บล็อก กรุณาอนุญาต Pop-up หรือเปิดแอปในแท็บใหม่';
   }
-  return 'ไม่สามารถเชื่อมต่อฐานข้อมูลกลางชั่วคราว ระบบได้บันทึกคะแนนสำรองในเครื่องเรียบร้อยแล้ว';
+  const detailHint = parsedError && parsedError !== raw ? parsedError : raw;
+  const shortDetail = detailHint ? ` (${detailHint.slice(0, 100)})` : '';
+  return `ไม่สามารถเชื่อมต่อฐานข้อมูลกลางชั่วคราว${shortDetail} ระบบได้บันทึกคะแนนสำรองในเครื่องเรียบร้อยแล้ว`;
 }
 
 export async function verifyClassroomCode(rawCode: string): Promise<{
@@ -644,6 +675,7 @@ export async function verifyClassroomCode(rawCode: string): Promise<{
 }
 
 export async function listTeacherClassrooms(user: User): Promise<ClassroomRoom[]> {
+  await auth.authStateReady();
   const isTeacher = await isAuthorizedTeacherUser(user);
   if (!isTeacher) return [];
 
@@ -763,7 +795,8 @@ export async function syncStudentSessionToCloud(
     const docRef = doc(db, COLLECTION_SESSIONS, docId);
     const payload = buildValidatedPayload(record, currentUser.uid, classCode);
 
-    let existingSnap;
+    let existingSnap: DocumentSnapshot<DocumentData> | null = null;
+    let getDeniedError: string | null = null;
     try {
       existingSnap = await getDoc(docRef);
     } catch (err) {
@@ -772,34 +805,36 @@ export async function syncStudentSessionToCloud(
         rawErr.includes('permission-denied') ||
         rawErr.includes('Missing or insufficient permissions')
       ) {
-        const authModeLabel = currentUser.isAnonymous ? 'Anonymous' : 'Google';
-        console.error('Firestore Get Existing Session Rejected:', {
+        // Pre-create getDoc on a non-existent doc can be rejected if published rules lack `resource == null`,
+        // or if a doc with the same ID belongs to an earlier UID. Continue into create-path diagnostics & setDoc:
+        // Firestore Rules still protect existing docs (updates require matching ownerUid + immutable rules).
+        getDeniedError = rawErr;
+        console.warn('Firestore Pre-Create Get Rejected — proceeding to create check:', {
           projectId: firebaseProjectId,
           firestoreDatabaseId,
           operationType: 'get',
           classCode,
-          authMode: authModeLabel,
+          authMode: currentUser.isAnonymous ? 'Anonymous' : 'Google',
           serverError: rawErr,
         });
-        throw new Error(
-          `[DIAG_CREATE:ไม่สามารถตรวจเอกสารเดิมในฐานข้อมูลกลางได้ (get ถูกปฏิเสธ) · Auth=${authModeLabel} · sessionId อาจถูกบันทึกไว้ด้วยบัญชี/รหัสผู้เล่นอื่นก่อนหน้านี้ หรือ Rules ปฏิเสธการอ่านบน ${firebaseProjectId}/${firestoreDatabaseId}]`
-        );
+      } else {
+        handleFirestoreError(err, OperationType.GET, path);
       }
-      handleFirestoreError(err, OperationType.GET, path);
     }
 
-    if (!existingSnap.exists()) {
+    if (!existingSnap || !existingSnap.exists()) {
       let roomSnap;
       try {
         roomSnap = await getDoc(doc(db, COLLECTION_CLASSROOMS, classCode));
       } catch (err) {
-        const msg = `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${classCode}" (${firebaseProjectId}/${firestoreDatabaseId}) ก่อนสร้างบันทึกได้`;
+        const reasonErr = err instanceof Error ? err.message : String(err);
+        const msg = `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${classCode}" (${firebaseProjectId}/${firestoreDatabaseId}) ก่อนสร้างบันทึกได้ (${reasonErr.slice(0, 80)})`;
         console.warn('Firestore Pre-flight Classroom Check Failed:', {
           projectId: firebaseProjectId,
           firestoreDatabaseId,
           classCode,
           authMode: currentUser.isAnonymous ? 'anonymous' : 'google',
-          reason: err instanceof Error ? err.message : String(err),
+          reason: reasonErr,
         });
         return { synced: false, reason: msg };
       }
@@ -862,6 +897,7 @@ export async function syncStudentSessionToCloud(
           operationType: 'create',
           classCode,
           authMode: authModeLabel,
+          getDeniedBeforeCreate: Boolean(getDeniedError),
           allClientRuleChecksPassed: diag.valid,
           checks: diag.checks,
           serverError: rawErr,
@@ -870,8 +906,11 @@ export async function syncStudentSessionToCloud(
           rawErr.includes('permission-denied') ||
           rawErr.includes('Missing or insufficient permissions')
         ) {
+          const extraNote = getDeniedError
+            ? ' (หมายเหตุ: ขั้นตอน getDoc และ setDoc ถูกปฏิเสธทั้งคู่ — อาจเกิดจาก Published Rules, App Check หรือมี sessionId เดิมของบัญชีอื่น)'
+            : '';
           throw new Error(
-            `[DIAG_CREATE:สร้างบันทึกไม่สำเร็จ (create ถูกปฏิเสธ) · Auth=${authModeLabel} · ห้อง=${classCode} (active=true) · ตรวจเงื่อนไข 17 ฟิลด์และ serverTimestamp ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}]`
+            `[DIAG_CREATE:สร้างบันทึกไม่สำเร็จ (create ถูกปฏิเสธ) · Auth=${authModeLabel} · ห้อง=${classCode} (active=true) · ตรวจเงื่อนไข 17 ฟิลด์และ serverTimestamp ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}${extraNote}]`
           );
         }
         handleFirestoreError(err, OperationType.CREATE, path);
@@ -1226,11 +1265,13 @@ export async function fetchCloudRecords(user: User): Promise<{
   records: StudentPlayRecord[];
   role: 'teacher' | 'student';
 }> {
-  if (!user.uid) {
+  await auth.authStateReady();
+  const activeUser = auth.currentUser ?? user;
+  if (!activeUser?.uid) {
     return { records: [], role: 'student' };
   }
 
-  const isTeacher = await isAuthorizedTeacherUser(user);
+  const isTeacher = await isAuthorizedTeacherUser(activeUser);
 
   try {
     const q = isTeacher
@@ -1241,7 +1282,7 @@ export async function fetchCloudRecords(user: User): Promise<{
         )
       : query(
           collection(db, COLLECTION_SESSIONS),
-          where('ownerUid', '==', user.uid),
+          where('ownerUid', '==', activeUser.uid),
           limit(50)
         );
 
@@ -1251,6 +1292,20 @@ export async function fetchCloudRecords(user: User): Promise<{
     );
     return { records, role: isTeacher ? 'teacher' : 'student' };
   } catch (err) {
+    const rawErr = err instanceof Error ? err.message : String(err);
+    if (isTeacher && rawErr.includes('failed-precondition')) {
+      try {
+        const fallbackSnap = await getDocs(
+          query(collection(db, COLLECTION_SESSIONS), limit(200))
+        );
+        const records = fallbackSnap.docs
+          .map((d) => docDataToStudentRecord(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.totalScore - a.totalScore);
+        return { records, role: 'teacher' };
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, COLLECTION_SESSIONS);
+      }
+    }
     handleFirestoreError(err, OperationType.LIST, COLLECTION_SESSIONS);
   }
 }

@@ -106,6 +106,69 @@ export default function App() {
     saveGameProgress(saveData);
   }, [saveData]);
 
+  const syncAllEligibleRecords = useCallback(
+    async (explicitClassCode?: string, providedUser?: User) => {
+      const allRecords = loadTeacherRecords();
+      const activeId = saveDataRef.current.activeSessionId;
+      const orderedRecords = [
+        ...allRecords.filter((r) => r.id === activeId),
+        ...allRecords.filter((r) => r.id !== activeId),
+      ];
+
+      const hasEligibleStageRecords = orderedRecords.some(
+        (r) =>
+          !r.isLegacyRecord &&
+          (r.completedStagesCount > 0 ||
+            ([1, 2, 3, 4] as MissionId[]).some((sid) => Boolean(r.stageDetails?.[sid]?.passed)))
+      );
+      if (!hasEligibleStageRecords) return;
+
+      const rawFallback = explicitClassCode ?? saveDataRef.current.classCode ?? '';
+      const fallbackCode = isValidClassCodeFormat(rawFallback)
+        ? normalizeClassCode(rawFallback)
+        : undefined;
+
+      const hasSyncableWithCode = orderedRecords.some(
+        (r) =>
+          !r.isLegacyRecord &&
+          (r.completedStagesCount > 0 ||
+            ([1, 2, 3, 4] as MissionId[]).some((sid) => Boolean(r.stageDetails?.[sid]?.passed))) &&
+          Boolean(isValidClassCodeFormat(r.classCode) ? r.classCode : fallbackCode)
+      );
+      if (!hasSyncableWithCode) {
+        setCloudSyncStatus(
+          'พบคะแนนในเครื่องรอส่ง: กรุณากรอกรหัสห้องเรียนจากครู (เช่น P3-1) เพื่อซิงก์ขึ้นฐานข้อมูลกลาง'
+        );
+        return;
+      }
+
+      try {
+        const user =
+          providedUser ??
+          auth.currentUser ??
+          firebaseUserRef.current ??
+          (await ensureStudentAnonymousAuth());
+        if (!firebaseUserRef.current || firebaseUserRef.current.uid !== user.uid) {
+          setFirebaseUser(user);
+        }
+        const batch = await syncAllLocalRecordsToCloud(orderedRecords, user, fallbackCode);
+        if (batch.syncedCount > 0) {
+          setCloudSyncRevision((v) => v + 1);
+          setCloudSyncStatus(
+            batch.failedCount > 0 && batch.lastErrorReason
+              ? `ซิงก์สำเร็จ ${batch.syncedCount} รายการ · ไม่สำเร็จ ${batch.failedCount} รายการ: ${batch.lastErrorReason}`
+              : `ซิงก์คะแนนขึ้นฐานข้อมูลกลางเรียบร้อยแล้ว (${batch.syncedCount} รายการ)`
+          );
+        } else if (batch.failedCount > 0 && batch.lastErrorReason) {
+          setCloudSyncStatus(batch.lastErrorReason);
+        }
+      } catch (err) {
+        setCloudSyncStatus(formatCloudSyncError(err));
+      }
+    },
+    []
+  );
+
   // Observe Firebase Auth state & auto-issue Anonymous UID for students without Gmail
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -121,67 +184,61 @@ export default function App() {
       }
       setFirebaseUser(user);
       if (!user) return;
-      const allRecords = loadTeacherRecords();
-      const activeId = saveDataRef.current.activeSessionId;
-      const orderedRecords = [
-        ...allRecords.filter((r) => r.id === activeId),
-        ...allRecords.filter((r) => r.id !== activeId),
-      ];
-      const fallbackCode = isValidClassCodeFormat(saveDataRef.current.classCode)
-        ? normalizeClassCode(saveDataRef.current.classCode ?? '')
-        : undefined;
-      try {
-        const batch = await syncAllLocalRecordsToCloud(orderedRecords, user, fallbackCode);
-        if (batch.syncedCount > 0) {
-          setCloudSyncRevision((v) => v + 1);
-          setCloudSyncStatus(
-            batch.failedCount > 0 && batch.lastErrorReason
-              ? `ซิงก์สำเร็จ ${batch.syncedCount} รายการ · ไม่สำเร็จ ${batch.failedCount} รายการ: ${batch.lastErrorReason}`
-              : 'ซิงก์คะแนนล่าสุดขึ้นฐานข้อมูลกลางแล้ว'
-          );
-        } else if (batch.failedCount > 0 && batch.lastErrorReason) {
-          setCloudSyncStatus(batch.lastErrorReason);
-        }
-      } catch (err) {
-        setCloudSyncStatus(formatCloudSyncError(err));
-      }
+      await syncAllEligibleRecords(saveDataRef.current.classCode, user);
     });
     return unsub;
-  }, []);
+  }, [syncAllEligibleRecords]);
 
   const syncRecordIfReady = useCallback(
     async (recordsList: StudentPlayRecord[], sessionId?: string) => {
       if (!sessionId) return;
       const rec = recordsList.find((r) => r.id === sessionId);
-      if (!rec || !isValidClassCodeFormat(rec.classCode) || rec.isLegacyRecord) return;
+      if (!rec || rec.isLegacyRecord) return;
+      const fallbackCode = isValidClassCodeFormat(saveDataRef.current.classCode)
+        ? normalizeClassCode(saveDataRef.current.classCode ?? '')
+        : undefined;
+      const effectiveCode = isValidClassCodeFormat(rec.classCode)
+        ? normalizeClassCode(rec.classCode ?? '')
+        : fallbackCode;
+      if (!effectiveCode) {
+        setCloudSyncStatus(
+          'ยังไม่ได้กรอกรหัสห้องเรียนจากครู (เช่น P3-1) จึงบันทึกเฉพาะในเครื่องไว้ก่อน'
+        );
+        return;
+      }
+
+      const recordToSync: StudentPlayRecord =
+        rec.classCode === effectiveCode ? rec : { ...rec, classCode: effectiveCode };
+
       try {
         const user =
           auth.currentUser ?? firebaseUserRef.current ?? (await ensureStudentAnonymousAuth());
         if (!firebaseUserRef.current || firebaseUserRef.current.uid !== user.uid) {
           setFirebaseUser(user);
         }
-        const res = await syncStudentSessionToCloud(rec, user);
-        const otherEligible = recordsList.filter(
-          (r) => r.id !== sessionId && !r.isLegacyRecord && isValidClassCodeFormat(r.classCode)
-        );
+        const res = await syncStudentSessionToCloud(recordToSync, user);
+        const otherEligible = recordsList.filter((r) => r.id !== sessionId && !r.isLegacyRecord);
         const otherBatch =
           otherEligible.length > 0
-            ? await syncAllLocalRecordsToCloud(otherEligible, user)
+            ? await syncAllLocalRecordsToCloud(otherEligible, user, fallbackCode)
             : { syncedCount: 0, failedCount: 0 };
 
         if (res.synced || otherBatch.syncedCount > 0) {
           setCloudSyncRevision((v) => v + 1);
         }
         if (res.synced) {
-          setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${rec.classCode} เรียบร้อยแล้ว`);
+          setCloudSyncStatus(`ซิงก์คะแนนเข้าห้องเรียน ${effectiveCode} เรียบร้อยแล้ว`);
         } else if (res.reason) {
           setCloudSyncStatus(res.reason);
+          showToast('บันทึกในเครื่องแล้ว (รอซิงก์ฐานข้อมูลกลาง)', res.reason, false);
         }
       } catch (err) {
-        setCloudSyncStatus(formatCloudSyncError(err));
+        const msg = formatCloudSyncError(err);
+        setCloudSyncStatus(msg);
+        showToast('บันทึกในเครื่องแล้ว (ซิงก์ฐานข้อมูลกลางไม่สำเร็จ)', msg, false);
       }
     },
-    []
+    [showToast]
   );
 
   const handleVerifyClassroomCode = useCallback(async (rawCode: string) => {
@@ -553,6 +610,7 @@ export default function App() {
     saveGameProgress(saveDataRef.current);
     setTeacherRecords(loadTeacherRecords());
     setShowTeacherDashboard(true);
+    void syncAllEligibleRecords(saveDataRef.current.classCode);
   };
 
   const handleQuizComplete = (result: QuizCompletionResult) => {
@@ -697,6 +755,8 @@ export default function App() {
           firebaseUser={firebaseUser}
           cloudSyncBusy={cloudSyncBusy}
           cloudSyncRevision={cloudSyncRevision}
+          cloudSyncStatus={cloudSyncStatus}
+          onSyncLocalToCloud={() => syncAllEligibleRecords(saveDataRef.current.classCode)}
           onSignInCloud={handleSignInCloud}
           onSignOutCloud={handleSignOutCloud}
           onClose={() => setShowTeacherDashboard(false)}
