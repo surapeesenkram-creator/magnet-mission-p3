@@ -63,10 +63,46 @@ function sanitizeSessionId(rawId: string): string {
   return cleaned && SAFE_ID_REGEX.test(cleaned) ? cleaned : `sess-${Date.now()}`;
 }
 
-const inFlightSessionSyncs = new Map<
-  string,
-  Promise<{ synced: boolean; reason?: string }>
->();
+export type SyncDiagnosticCode =
+  | 'SYNCED'
+  | 'AUTH_MISSING'
+  | 'LEGACY_RECORD'
+  | 'CLASS_CODE_MISSING'
+  | 'GET_PERMISSION_DENIED'
+  | 'CREATE_PERMISSION_DENIED'
+  | 'UPDATE_PERMISSION_DENIED'
+  | 'OWNER_MISMATCH'
+  | 'PAYLOAD_VALIDATION_FAILED'
+  | 'CLASSROOM_INACTIVE'
+  | 'CLASSROOM_MISSING'
+  | 'CLASSROOM_CHECK_PERMISSION_DENIED'
+  | 'AUTH_UID_CHANGED'
+  | 'UNKNOWN_ERROR';
+
+export interface SyncDiagnosticDetails {
+  code: SyncDiagnosticCode;
+  operation: 'preflight' | 'get' | 'create' | 'update';
+  projectId: string;
+  firestoreDatabaseId: string;
+  classCode?: string;
+  authMode?: 'Anonymous' | 'Google';
+  classroomExists?: boolean;
+  classroomActive?: boolean;
+  classroomCheckError?: string;
+  payloadValid?: boolean;
+  failedChecks?: string[];
+  checks?: Record<string, boolean | string | number>;
+  serverError?: string;
+}
+
+export interface SyncSessionResult {
+  synced: boolean;
+  reason?: string;
+  diagnosticCode: SyncDiagnosticCode;
+  diagnostics?: SyncDiagnosticDetails;
+}
+
+const inFlightSessionSyncs = new Map<string, Promise<SyncSessionResult>>();
 const confirmedCompletedSessions = new Set<string>();
 
 function toValidIsoTimestamp(raw: unknown, fallbackIso: string): string {
@@ -543,12 +579,31 @@ function diagnoseCreatePayload(
   };
 }
 
+function isPermissionDeniedError(err: unknown): boolean {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'permission-denied'
+  ) {
+    return true;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('permission-denied') ||
+    raw.includes('Missing or insufficient permissions')
+  );
+}
+
 export function formatCloudSyncError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('[DIAG_CREATE:')) {
-    const match = raw.match(/\[DIAG_CREATE:([^\]]+)\]/);
-    if (match?.[1]) {
-      return match[1];
+  for (const tag of ['DIAG_GET', 'DIAG_CREATE', 'DIAG_UPDATE'] as const) {
+    const marker = `[${tag}:`;
+    if (raw.includes(marker)) {
+      const match = raw.match(new RegExp(`\\[${tag}:([^\\]]+)\\]`));
+      if (match?.[1]) {
+        return match[1];
+      }
     }
   }
 
@@ -745,22 +800,162 @@ export async function saveTeacherClassroom(params: {
   }
 }
 
+interface ClassroomPreflightState {
+  exists: boolean;
+  active: boolean;
+  checkPermissionDenied: boolean;
+  checkError?: string;
+}
+
+async function inspectClassroomState(classCode: string): Promise<ClassroomPreflightState> {
+  try {
+    const roomSnap = await getDoc(doc(db, COLLECTION_CLASSROOMS, classCode));
+    if (!roomSnap.exists()) {
+      return {
+        exists: false,
+        active: false,
+        checkPermissionDenied: false,
+      };
+    }
+    return {
+      exists: true,
+      active: roomSnap.data().active === true,
+      checkPermissionDenied: false,
+    };
+  } catch (err) {
+    const reasonErr = err instanceof Error ? err.message : String(err);
+    return {
+      exists: false,
+      active: false,
+      checkPermissionDenied: isPermissionDeniedError(err),
+      checkError: reasonErr,
+    };
+  }
+}
+
+function diagnoseUpdatePayload(params: {
+  docId: string;
+  prev: DocumentData;
+  nextPayload: StudentSessionPayload;
+  prevStages: Record<string, StageAttemptDetail>;
+  mergedStages: Record<string, StageAttemptDetail>;
+  nextTotalScore: number;
+  mergedCompletedCount: number;
+  activeUser: User;
+  classroomState: ClassroomPreflightState;
+}) {
+  const {
+    docId,
+    prev,
+    nextPayload,
+    prevStages,
+    mergedStages,
+    nextTotalScore,
+    mergedCompletedCount,
+    activeUser,
+    classroomState,
+  } = params;
+
+  const baseDiag = diagnoseCreatePayload(docId, nextPayload, activeUser, {
+    exists: classroomState.exists,
+    active: classroomState.active,
+  });
+
+  const ownerMatches = prev.ownerUid === activeUser.uid;
+  const prevCompletedBelow4 =
+    typeof prev.completedStagesCount === 'number' && prev.completedStagesCount < 4;
+  const existingClassCodeValid =
+    typeof prev.classCode === 'string' && prev.classCode === nextPayload.classCode;
+  const prevScore = typeof prev.totalScore === 'number' ? prev.totalScore : 0;
+  const prevCompleted =
+    typeof prev.completedStagesCount === 'number' ? prev.completedStagesCount : 0;
+  const totalScoreMonotonic = nextTotalScore >= prevScore;
+  const completedStagesMonotonic = mergedCompletedCount >= prevCompleted;
+
+  let stagesNotTampered = true;
+  for (const sid of ['1', '2', '3', '4'] as const) {
+    const oldEntry = prevStages[sid];
+    if (!oldEntry) continue;
+    const newEntry = mergedStages[sid];
+    if (
+      !newEntry ||
+      newEntry.stageId !== oldEntry.stageId ||
+      newEntry.score !== oldEntry.score ||
+      newEntry.correct !== oldEntry.correct ||
+      newEntry.wrong !== oldEntry.wrong ||
+      newEntry.total !== oldEntry.total ||
+      newEntry.stars !== oldEntry.stars ||
+      newEntry.passed !== oldEntry.passed ||
+      newEntry.completedAt !== oldEntry.completedAt
+    ) {
+      stagesNotTampered = false;
+      break;
+    }
+  }
+
+  const extraChecks: Array<[string, boolean]> = [
+    ['existing.ownerUid==auth.uid', ownerMatches],
+    ['existing.completedStagesCount<4', prevCompletedBelow4],
+    ['incoming.classCode==existing.classCode', existingClassCodeValid],
+    ['totalScore>=existing.totalScore', totalScoreMonotonic],
+    ['completedStagesCount>=existing.completedStagesCount', completedStagesMonotonic],
+    ['stagesNotTampered', stagesNotTampered],
+  ];
+
+  const failedChecks = [...baseDiag.failedChecks];
+  const passedChecks = [...baseDiag.passedChecks];
+  const checkResults = { ...baseDiag.checkResults };
+  for (const [label, ok] of extraChecks) {
+    checkResults[label] = ok ? 'PASS' : 'FAIL';
+    if (ok) {
+      passedChecks.push(label);
+    } else {
+      failedChecks.push(label);
+    }
+  }
+
+  return {
+    valid: failedChecks.length === 0,
+    passedChecks,
+    failedChecks,
+    checkResults,
+    checks: {
+      ...baseDiag.checks,
+      ownerMatches,
+      prevCompletedBelow4,
+      existingClassCodeValid,
+      totalScoreMonotonic,
+      completedStagesMonotonic,
+      stagesNotTampered,
+    },
+  };
+}
+
 export async function syncStudentSessionToCloud(
   record: StudentPlayRecord,
   user: User
-): Promise<{ synced: boolean; reason?: string }> {
+): Promise<SyncSessionResult> {
   await auth.authStateReady();
   const activeUser = auth.currentUser ?? user;
   if (!activeUser?.uid) {
-    return { synced: false, reason: 'ยังไม่มีรหัสผู้เล่น Firebase Auth (isSignedIn = false)' };
+    return {
+      synced: false,
+      diagnosticCode: 'AUTH_MISSING',
+      reason: 'ยังไม่มีรหัสผู้เล่น Firebase Auth (isSignedIn = false)',
+    };
   }
   if (record.isLegacyRecord) {
-    return { synced: false, reason: 'ข้อมูลชุดเก่าจะถูกเก็บรักษาใน LocalStorage ของเครื่อง' };
+    return {
+      synced: false,
+      diagnosticCode: 'LEGACY_RECORD',
+      reason: 'ข้อมูลชุดเก่าจะถูกเก็บรักษาใน LocalStorage ของเครื่อง',
+    };
   }
   const classCode = normalizeClassCode(record.classCode ?? '');
   if (!isValidClassCodeFormat(classCode)) {
     return {
       synced: false,
+      diagnosticCode: 'CLASS_CODE_MISSING',
       reason: 'กรุณากรอกรหัสห้องเรียนจากครูก่อนส่งคะแนนเข้าสู่ฐานข้อมูลกลาง',
     };
   }
@@ -768,21 +963,25 @@ export async function syncStudentSessionToCloud(
   const docId = sanitizeSessionId(record.id);
   const confirmedKey = `${activeUser.uid}:${docId}`;
   if (record.completedStagesCount >= 4 && confirmedCompletedSessions.has(confirmedKey)) {
-    return { synced: true };
+    return { synced: true, diagnosticCode: 'SYNCED' };
   }
 
   const previousSync = inFlightSessionSyncs.get(docId);
 
-  const runSync = async (): Promise<{ synced: boolean; reason?: string }> => {
+  const runSync = async (): Promise<SyncSessionResult> => {
     await auth.authStateReady();
     const currentUser = auth.currentUser ?? activeUser;
     if (!currentUser?.uid) {
-      return { synced: false, reason: 'สถานะการเข้าสู่ระบบหลุดก่อนส่งข้อมูล (isSignedIn = false)' };
+      return {
+        synced: false,
+        diagnosticCode: 'AUTH_MISSING',
+        reason: 'สถานะการเข้าสู่ระบบหลุดก่อนส่งข้อมูล (isSignedIn = false)',
+      };
     }
 
     const currentConfirmedKey = `${currentUser.uid}:${docId}`;
     if (record.completedStagesCount >= 4 && confirmedCompletedSessions.has(currentConfirmedKey)) {
-      return { synced: true };
+      return { synced: true, diagnosticCode: 'SYNCED' };
     }
 
     try {
@@ -791,63 +990,123 @@ export async function syncStudentSessionToCloud(
       console.warn('Firebase Auth getIdToken warning before sync:', tokenErr);
     }
 
+    const authModeLabel: 'Anonymous' | 'Google' = currentUser.isAnonymous ? 'Anonymous' : 'Google';
     const path = `${COLLECTION_SESSIONS}/${docId}`;
     const docRef = doc(db, COLLECTION_SESSIONS, docId);
     const payload = buildValidatedPayload(record, currentUser.uid, classCode);
 
-    let existingSnap: DocumentSnapshot<DocumentData> | null = null;
-    let getDeniedError: string | null = null;
+    // Step 1: Verify existence & ownership via getDoc.
+    // NEVER infer "!exists()" or proceed to setDoc if getDoc fails with permission-denied.
+    let existingSnap: DocumentSnapshot<DocumentData>;
     try {
       existingSnap = await getDoc(docRef);
     } catch (err) {
       const rawErr = err instanceof Error ? err.message : String(err);
-      if (
-        rawErr.includes('permission-denied') ||
-        rawErr.includes('Missing or insufficient permissions')
-      ) {
-        // Pre-create getDoc on a non-existent doc can be rejected if published rules lack `resource == null`,
-        // or if a doc with the same ID belongs to an earlier UID. Continue into create-path diagnostics & setDoc:
-        // Firestore Rules still protect existing docs (updates require matching ownerUid + immutable rules).
-        getDeniedError = rawErr;
-        console.warn('Firestore Pre-Create Get Rejected — proceeding to create check:', {
+      if (isPermissionDeniedError(err)) {
+        const classroomState = await inspectClassroomState(classCode);
+        const diag = diagnoseCreatePayload(docId, payload, currentUser, {
+          exists: classroomState.exists,
+          active: classroomState.active,
+        });
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'GET_PERMISSION_DENIED',
+          operation: 'get',
           projectId: firebaseProjectId,
           firestoreDatabaseId,
-          operationType: 'get',
           classCode,
-          authMode: currentUser.isAnonymous ? 'Anonymous' : 'Google',
+          authMode: authModeLabel,
+          classroomExists: classroomState.exists,
+          classroomActive: classroomState.active,
+          classroomCheckError: classroomState.checkError,
+          payloadValid: diag.valid,
+          failedChecks: diag.failedChecks,
+          checks: diag.checks,
           serverError: rawErr,
-        });
-      } else {
-        handleFirestoreError(err, OperationType.GET, path);
-      }
-    }
+        };
+        console.error('Firestore Session Get Rejected (GET_PERMISSION_DENIED):', diagnostics);
 
-    if (!existingSnap || !existingSnap.exists()) {
-      let roomSnap;
-      try {
-        roomSnap = await getDoc(doc(db, COLLECTION_CLASSROOMS, classCode));
-      } catch (err) {
-        const reasonErr = err instanceof Error ? err.message : String(err);
-        const msg = `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${classCode}" (${firebaseProjectId}/${firestoreDatabaseId}) ก่อนสร้างบันทึกได้ (${reasonErr.slice(0, 80)})`;
-        console.warn('Firestore Pre-flight Classroom Check Failed:', {
-          projectId: firebaseProjectId,
-          firestoreDatabaseId,
-          classCode,
-          authMode: currentUser.isAnonymous ? 'anonymous' : 'google',
-          reason: reasonErr,
-        });
-        return { synced: false, reason: msg };
-      }
+        const classroomSummary = classroomState.checkError
+          ? `ตรวจห้อง=${classCode} ไม่สำเร็จ (${classroomState.checkError.slice(0, 60)})`
+          : !classroomState.exists
+            ? `ไม่พบห้อง=${classCode}`
+            : classroomState.active
+              ? `ห้อง=${classCode} (active=true)`
+              : `ห้อง=${classCode} (active=false)`;
 
-      if (!roomSnap.exists()) {
         return {
           synced: false,
+          diagnosticCode: 'GET_PERMISSION_DENIED',
+          diagnostics,
+          reason: `สิทธิ์อ่านเอกสารถูกปฏิเสธในขั้นตอน getDoc (GET permission-denied) จึงไม่สามารถยืนยันได้ว่าเอกสารไม่มีอยู่จริง และระงับการเรียก setDoc เพื่อป้องกันการทับหรือซ้ำซ้อนข้อมูล · Auth=${authModeLabel} · ${classroomSummary} · Payload=${diag.valid ? 'PASS' : `FAIL(${diag.failedChecks.join(',')})`} (สาเหตุที่เป็นไปได้: sessionId นี้ถูกสร้างไว้ด้วย UID อื่นแล้ว หรือ Published Rules / App Check บน ${firebaseProjectId}/${firestoreDatabaseId} ปฏิเสธการอ่าน)`,
+        };
+      }
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+
+    // Step 2: Verified non-existent document -> validate classroom & payload -> create via setDoc.
+    if (!existingSnap.exists()) {
+      const classroomState = await inspectClassroomState(classCode);
+      if (classroomState.checkError) {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'CLASSROOM_CHECK_PERMISSION_DENIED',
+          operation: 'preflight',
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          authMode: authModeLabel,
+          classroomExists: false,
+          classroomActive: false,
+          classroomCheckError: classroomState.checkError,
+          serverError: classroomState.checkError,
+        };
+        console.warn(
+          'Firestore Pre-flight Classroom Check Failed (CLASSROOM_CHECK_PERMISSION_DENIED):',
+          diagnostics
+        );
+        return {
+          synced: false,
+          diagnosticCode: 'CLASSROOM_CHECK_PERMISSION_DENIED',
+          diagnostics,
+          reason: `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${classCode}" (${firebaseProjectId}/${firestoreDatabaseId}) ก่อนสร้างบันทึกได้ (ไม่ผ่าน isActiveClassroom: ${classroomState.checkError.slice(0, 80)})`,
+        };
+      }
+
+      if (!classroomState.exists) {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'CLASSROOM_MISSING',
+          operation: 'preflight',
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          authMode: authModeLabel,
+          classroomExists: false,
+          classroomActive: false,
+        };
+        console.warn('Firestore Classroom Missing (CLASSROOM_MISSING):', diagnostics);
+        return {
+          synced: false,
+          diagnosticCode: 'CLASSROOM_MISSING',
+          diagnostics,
           reason: `ไม่พบเอกสาร classrooms/${classCode} ใน ${firebaseProjectId}/${firestoreDatabaseId} (ไม่ผ่าน isActiveClassroom)`,
         };
       }
-      if (roomSnap.data().active !== true) {
+
+      if (!classroomState.active) {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'CLASSROOM_INACTIVE',
+          operation: 'preflight',
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          authMode: authModeLabel,
+          classroomExists: true,
+          classroomActive: false,
+        };
+        console.warn('Firestore Classroom Inactive (CLASSROOM_INACTIVE):', diagnostics);
         return {
           synced: false,
+          diagnosticCode: 'CLASSROOM_INACTIVE',
+          diagnostics,
           reason: `ห้องเรียน ${classCode} ปิดรับคะแนนชั่วคราว (active !== true ไม่ผ่าน isActiveClassroom)`,
         };
       }
@@ -857,23 +1116,42 @@ export async function syncStudentSessionToCloud(
         active: true,
       });
       if (!diag.valid) {
-        console.warn('Firestore Create Pre-flight Validation Failed:', {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'PAYLOAD_VALIDATION_FAILED',
+          operation: 'create',
           projectId: firebaseProjectId,
           firestoreDatabaseId,
           classCode,
+          authMode: authModeLabel,
+          classroomExists: true,
+          classroomActive: true,
+          payloadValid: false,
           failedChecks: diag.failedChecks,
           checks: diag.checks,
-        });
+        };
+        console.warn('Firestore Create Pre-flight Payload Failed (PAYLOAD_VALIDATION_FAILED):', diagnostics);
         return {
           synced: false,
-          reason: `ข้อมูลไม่ผ่านเงื่อนไขก่อนส่ง (${diag.failedChecks.join(', ')})`,
+          diagnosticCode: 'PAYLOAD_VALIDATION_FAILED',
+          diagnostics,
+          reason: `ข้อมูลไม่ผ่านเงื่อนไข Rules ก่อนสร้างบันทึก (${diag.failedChecks.join(', ')})`,
         };
       }
 
       const latestUser = auth.currentUser;
       if (!latestUser?.uid || latestUser.uid !== payload.ownerUid) {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'AUTH_UID_CHANGED',
+          operation: 'create',
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode,
+          authMode: authModeLabel,
+        };
         return {
           synced: false,
+          diagnosticCode: 'AUTH_UID_CHANGED',
+          diagnostics,
           reason: 'รหัสผู้เล่น Firebase Auth เปลี่ยนแปลงระหว่างกำลังส่งข้อมูล กรุณาลองซิงก์อีกครั้ง',
         };
       }
@@ -887,44 +1165,59 @@ export async function syncStudentSessionToCloud(
         if (payload.completedStagesCount >= 4) {
           confirmedCompletedSessions.add(currentConfirmedKey);
         }
-        return { synced: true };
+        return { synced: true, diagnosticCode: 'SYNCED' };
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
-        const authModeLabel = currentUser.isAnonymous ? 'Anonymous' : 'Google';
-        console.error('Firestore Create Rejected (Privacy-Safe Diagnostics):', {
-          projectId: firebaseProjectId,
-          firestoreDatabaseId,
-          operationType: 'create',
-          classCode,
-          authMode: authModeLabel,
-          getDeniedBeforeCreate: Boolean(getDeniedError),
-          allClientRuleChecksPassed: diag.valid,
-          checks: diag.checks,
-          serverError: rawErr,
-        });
-        if (
-          rawErr.includes('permission-denied') ||
-          rawErr.includes('Missing or insufficient permissions')
-        ) {
-          const extraNote = getDeniedError
-            ? ' (หมายเหตุ: ขั้นตอน getDoc และ setDoc ถูกปฏิเสธทั้งคู่ — อาจเกิดจาก Published Rules, App Check หรือมี sessionId เดิมของบัญชีอื่น)'
-            : '';
-          throw new Error(
-            `[DIAG_CREATE:สร้างบันทึกไม่สำเร็จ (create ถูกปฏิเสธ) · Auth=${authModeLabel} · ห้อง=${classCode} (active=true) · ตรวจเงื่อนไข 17 ฟิลด์และ serverTimestamp ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}${extraNote}]`
-          );
+        if (isPermissionDeniedError(err)) {
+          const diagnostics: SyncDiagnosticDetails = {
+            code: 'CREATE_PERMISSION_DENIED',
+            operation: 'create',
+            projectId: firebaseProjectId,
+            firestoreDatabaseId,
+            classCode,
+            authMode: authModeLabel,
+            classroomExists: true,
+            classroomActive: true,
+            payloadValid: diag.valid,
+            failedChecks: diag.failedChecks,
+            checks: diag.checks,
+            serverError: rawErr,
+          };
+          console.error('Firestore Session Create Rejected (CREATE_PERMISSION_DENIED):', diagnostics);
+          return {
+            synced: false,
+            diagnosticCode: 'CREATE_PERMISSION_DENIED',
+            diagnostics,
+            reason: `สร้างบันทึกไม่สำเร็จ (CREATE permission-denied) · getDoc ยืนยันว่ายังไม่มีเอกสารเดิม · Auth=${authModeLabel} · ห้อง=${classCode} (active=true) · ตรวจเงื่อนไข 17 ฟิลด์และ serverTimestamp ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}`,
+          };
         }
         handleFirestoreError(err, OperationType.CREATE, path);
       }
     }
 
+    // Step 3: Verified existing document -> enforce ownership & monotonicity before updateDoc.
     const prev = existingSnap.data();
-    // Never overwrite another player's UID record or frozen 4/4 completed record
     if (prev.ownerUid !== currentUser.uid) {
-      return { synced: false, reason: 'บันทึกนี้เป็นของผู้ใช้อื่น ไม่สามารถแก้ไขได้' };
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'OWNER_MISMATCH',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: typeof prev.classCode === 'string' ? prev.classCode : classCode,
+        authMode: authModeLabel,
+      };
+      console.warn('Firestore Session Owner Mismatch (OWNER_MISMATCH):', diagnostics);
+      return {
+        synced: false,
+        diagnosticCode: 'OWNER_MISMATCH',
+        diagnostics,
+        reason: 'เอกสารเดิมในฐานข้อมูลกลางเป็นของ UID อื่น (OWNER_MISMATCH) — ระบบไม่เขียนทับเอกสารเดิมและไม่สร้างคะแนนซ้ำ',
+      };
     }
+
     if (typeof prev.completedStagesCount === 'number' && prev.completedStagesCount >= 4) {
       confirmedCompletedSessions.add(currentConfirmedKey);
-      return { synced: true };
+      return { synced: true, diagnosticCode: 'SYNCED' };
     }
 
     // Keep already-saved stage entries immutable to satisfy stagesNotTampered rule
@@ -964,11 +1257,146 @@ export async function syncStudentSessionToCloud(
       minAllowed,
       maxAllowed
     );
+    const mergedAccuracy =
+      mergedTotal > 0 ? Math.round((mergedCorrect / mergedTotal) * 1000) / 10 : null;
+
+    const existingClassCode =
+      typeof prev.classCode === 'string' && prev.classCode.trim()
+        ? normalizeClassCode(prev.classCode)
+        : classCode;
+
+    const classroomState = await inspectClassroomState(existingClassCode);
+    if (classroomState.checkError) {
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'CLASSROOM_CHECK_PERMISSION_DENIED',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: existingClassCode,
+        authMode: authModeLabel,
+        classroomExists: false,
+        classroomActive: false,
+        classroomCheckError: classroomState.checkError,
+        serverError: classroomState.checkError,
+      };
+      console.warn(
+        'Firestore Update Classroom Check Failed (CLASSROOM_CHECK_PERMISSION_DENIED):',
+        diagnostics
+      );
+      return {
+        synced: false,
+        diagnosticCode: 'CLASSROOM_CHECK_PERMISSION_DENIED',
+        diagnostics,
+        reason: `ไม่สามารถตรวจสิทธิ์ห้องเรียน "${existingClassCode}" ก่อนอัปเดตคะแนนได้ (ไม่ผ่าน isActiveClassroom: ${classroomState.checkError.slice(0, 80)})`,
+      };
+    }
+
+    if (!classroomState.exists) {
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'CLASSROOM_MISSING',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: existingClassCode,
+        authMode: authModeLabel,
+        classroomExists: false,
+        classroomActive: false,
+      };
+      console.warn('Firestore Update Classroom Missing (CLASSROOM_MISSING):', diagnostics);
+      return {
+        synced: false,
+        diagnosticCode: 'CLASSROOM_MISSING',
+        diagnostics,
+        reason: `ไม่พบเอกสาร classrooms/${existingClassCode} จึงไม่สามารถอัปเดตคะแนนได้ (ไม่ผ่าน isActiveClassroom)`,
+      };
+    }
+
+    if (!classroomState.active) {
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'CLASSROOM_INACTIVE',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: existingClassCode,
+        authMode: authModeLabel,
+        classroomExists: true,
+        classroomActive: false,
+      };
+      console.warn('Firestore Update Classroom Inactive (CLASSROOM_INACTIVE):', diagnostics);
+      return {
+        synced: false,
+        diagnosticCode: 'CLASSROOM_INACTIVE',
+        diagnostics,
+        reason: `ห้องเรียน ${existingClassCode} ปิดรับคะแนนชั่วคราว (active !== true ไม่ผ่าน isActiveClassroom)`,
+      };
+    }
+
+    const mergedPayloadForRuleCheck: StudentSessionPayload = {
+      ownerUid: typeof prev.ownerUid === 'string' ? prev.ownerUid : currentUser.uid,
+      classCode: existingClassCode,
+      studentName: payload.studentName,
+      dateKey: payload.dateKey,
+      playedAt: payload.playedAt,
+      totalScore: nextTotalScore,
+      totalStars: mergedStars,
+      totalCorrect: mergedCorrect,
+      totalWrong: mergedWrong,
+      totalQuestions: mergedTotal,
+      accuracyPercent: mergedAccuracy,
+      discoveredCount,
+      completedStagesCount: mergedCompletedCount,
+      isLegacyRecord: false,
+      stageDetails: mergedStages,
+    };
+
+    const updateDiag = diagnoseUpdatePayload({
+      docId,
+      prev,
+      nextPayload: mergedPayloadForRuleCheck,
+      prevStages,
+      mergedStages,
+      nextTotalScore,
+      mergedCompletedCount,
+      activeUser: currentUser,
+      classroomState,
+    });
+    if (!updateDiag.valid) {
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'PAYLOAD_VALIDATION_FAILED',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: existingClassCode,
+        authMode: authModeLabel,
+        classroomExists: true,
+        classroomActive: true,
+        payloadValid: false,
+        failedChecks: updateDiag.failedChecks,
+        checks: updateDiag.checks,
+      };
+      console.warn('Firestore Update Pre-flight Payload Failed (PAYLOAD_VALIDATION_FAILED):', diagnostics);
+      return {
+        synced: false,
+        diagnosticCode: 'PAYLOAD_VALIDATION_FAILED',
+        diagnostics,
+        reason: `ข้อมูลไม่ผ่านเงื่อนไข Rules ก่อนอัปเดตบันทึก (${updateDiag.failedChecks.join(', ')})`,
+      };
+    }
 
     const latestUserForUpdate = auth.currentUser;
     if (!latestUserForUpdate?.uid || latestUserForUpdate.uid !== currentUser.uid) {
+      const diagnostics: SyncDiagnosticDetails = {
+        code: 'AUTH_UID_CHANGED',
+        operation: 'update',
+        projectId: firebaseProjectId,
+        firestoreDatabaseId,
+        classCode: existingClassCode,
+        authMode: authModeLabel,
+      };
       return {
         synced: false,
+        diagnosticCode: 'AUTH_UID_CHANGED',
+        diagnostics,
         reason: 'รหัสผู้เล่น Firebase Auth เปลี่ยนแปลงระหว่างอัปเดตข้อมูล กรุณาลองซิงก์อีกครั้ง',
       };
     }
@@ -983,8 +1411,7 @@ export async function syncStudentSessionToCloud(
         totalCorrect: mergedCorrect,
         totalWrong: mergedWrong,
         totalQuestions: mergedTotal,
-        accuracyPercent:
-          mergedTotal > 0 ? Math.round((mergedCorrect / mergedTotal) * 1000) / 10 : null,
+        accuracyPercent: mergedAccuracy,
         discoveredCount,
         completedStagesCount: mergedCompletedCount,
         isLegacyRecord: false,
@@ -994,8 +1421,32 @@ export async function syncStudentSessionToCloud(
       if (mergedCompletedCount >= 4) {
         confirmedCompletedSessions.add(currentConfirmedKey);
       }
-      return { synced: true };
+      return { synced: true, diagnosticCode: 'SYNCED' };
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
+      if (isPermissionDeniedError(err)) {
+        const diagnostics: SyncDiagnosticDetails = {
+          code: 'UPDATE_PERMISSION_DENIED',
+          operation: 'update',
+          projectId: firebaseProjectId,
+          firestoreDatabaseId,
+          classCode: existingClassCode,
+          authMode: authModeLabel,
+          classroomExists: true,
+          classroomActive: true,
+          payloadValid: updateDiag.valid,
+          failedChecks: updateDiag.failedChecks,
+          checks: updateDiag.checks,
+          serverError: rawErr,
+        };
+        console.error('Firestore Session Update Rejected (UPDATE_PERMISSION_DENIED):', diagnostics);
+        return {
+          synced: false,
+          diagnosticCode: 'UPDATE_PERMISSION_DENIED',
+          diagnostics,
+          reason: `อัปเดตบันทึกไม่สำเร็จ (UPDATE permission-denied) · Auth=${authModeLabel} · ห้อง=${existingClassCode} (active=true) · ตรวจเงื่อนไข update ฝั่งแอปผ่านครบแล้ว → กรุณาตรวจสอบ Published Rules หรือ App Check บน ${firebaseProjectId}/${firestoreDatabaseId}`,
+        };
+      }
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
   };
@@ -1022,6 +1473,8 @@ export async function syncAllLocalRecordsToCloud(
   failedCount: number;
   lastSyncedClassCode?: string;
   lastErrorReason?: string;
+  lastDiagnosticCode?: SyncDiagnosticCode;
+  diagnosticCounts?: Partial<Record<SyncDiagnosticCode, number>>;
 }> {
   const normalizedFallback =
     fallbackClassCode && isValidClassCodeFormat(fallbackClassCode)
@@ -1032,6 +1485,8 @@ export async function syncAllLocalRecordsToCloud(
   let failedCount = 0;
   let lastSyncedClassCode: string | undefined;
   let lastErrorReason: string | undefined;
+  let lastDiagnosticCode: SyncDiagnosticCode | undefined;
+  const diagnosticCounts: Partial<Record<SyncDiagnosticCode, number>> = {};
 
   for (const rec of records) {
     if (rec.isLegacyRecord) continue;
@@ -1056,10 +1511,14 @@ export async function syncAllLocalRecordsToCloud(
       } else if (res.reason) {
         failedCount += 1;
         lastErrorReason = res.reason;
+        lastDiagnosticCode = res.diagnosticCode;
+        diagnosticCounts[res.diagnosticCode] = (diagnosticCounts[res.diagnosticCode] ?? 0) + 1;
       }
     } catch (err) {
       failedCount += 1;
       lastErrorReason = formatCloudSyncError(err);
+      lastDiagnosticCode = 'UNKNOWN_ERROR';
+      diagnosticCounts.UNKNOWN_ERROR = (diagnosticCounts.UNKNOWN_ERROR ?? 0) + 1;
     }
   }
 
@@ -1068,6 +1527,8 @@ export async function syncAllLocalRecordsToCloud(
     failedCount,
     lastSyncedClassCode,
     lastErrorReason,
+    lastDiagnosticCode,
+    diagnosticCounts,
   };
 }
 
