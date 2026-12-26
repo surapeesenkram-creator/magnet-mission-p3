@@ -7,7 +7,6 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -731,17 +730,24 @@ export async function verifyClassroomCode(rawCode: string): Promise<{
 
 export async function listTeacherClassrooms(user: User): Promise<ClassroomRoom[]> {
   await auth.authStateReady();
-  const isTeacher = await isAuthorizedTeacherUser(user);
+  const activeUser = auth.currentUser ?? user;
+  const isTeacher = await isAuthorizedTeacherUser(activeUser);
   if (!isTeacher) return [];
 
   try {
     const snap = await getDocs(
-      query(collection(db, COLLECTION_CLASSROOMS), limit(50))
+      query(
+        collection(db, COLLECTION_CLASSROOMS),
+        where('teacherUid', '==', activeUser.uid),
+        limit(50)
+      )
     );
     return snap.docs.map((d) => {
       const data = d.data();
+      // Always use the Firestore document ID (d.id) because Security Rules look up /classrooms/{classCode} by ID
+      const docCode = normalizeClassCode(d.id);
       return {
-        code: typeof data.code === 'string' ? data.code : d.id,
+        code: isValidClassCodeFormat(docCode) ? docCode : d.id,
         title: typeof data.title === 'string' ? data.title : d.id,
         teacherUid: typeof data.teacherUid === 'string' ? data.teacherUid : '',
         active: Boolean(data.active),
@@ -1735,37 +1741,73 @@ export async function fetchCloudRecords(user: User): Promise<{
   const isTeacher = await isAuthorizedTeacherUser(activeUser);
 
   try {
-    const q = isTeacher
-      ? query(
-          collection(db, COLLECTION_SESSIONS),
-          orderBy('totalScore', 'desc'),
-          limit(200)
+    if (isTeacher) {
+      const ownedRooms = await listTeacherClassrooms(activeUser);
+      const roomCodes = Array.from(
+        new Set(
+          ownedRooms
+            .filter(
+              (room) =>
+                room.teacherUid === activeUser.uid &&
+                isValidClassCodeFormat(room.code)
+            )
+            .map((room) => room.code)
         )
-      : query(
-          collection(db, COLLECTION_SESSIONS),
-          where('ownerUid', '==', activeUser.uid),
-          limit(50)
-        );
+      );
+      if (roomCodes.length === 0) {
+        return { records: [], role: 'teacher' };
+      }
 
+      const snapshots = await Promise.all(
+        roomCodes.map(async (roomCode) => {
+          try {
+            return await getDocs(
+              query(
+                collection(db, COLLECTION_SESSIONS),
+                where('classCode', '==', roomCode),
+                limit(200)
+              )
+            );
+          } catch (roomErr) {
+            handleFirestoreError(
+              roomErr,
+              OperationType.LIST,
+              `${COLLECTION_SESSIONS} (classCode=${roomCode})`
+            );
+          }
+        })
+      );
+
+      const byId = new Map<string, StudentPlayRecord>();
+      for (const snap of snapshots) {
+        for (const d of snap.docs) {
+          byId.set(
+            d.id,
+            docDataToStudentRecord(d.id, d.data() as Record<string, unknown>)
+          );
+        }
+      }
+
+      const records = Array.from(byId.values()).sort(
+        (a, b) => b.totalScore - a.totalScore
+      );
+      return { records, role: 'teacher' };
+    }
+
+    const q = query(
+      collection(db, COLLECTION_SESSIONS),
+      where('ownerUid', '==', activeUser.uid),
+      limit(50)
+    );
     const snapshot = await getDocs(q);
     const records = snapshot.docs.map((d) =>
       docDataToStudentRecord(d.id, d.data() as Record<string, unknown>)
     );
-    return { records, role: isTeacher ? 'teacher' : 'student' };
+    return { records, role: 'student' };
   } catch (err) {
-    const rawErr = err instanceof Error ? err.message : String(err);
-    if (isTeacher && rawErr.includes('failed-precondition')) {
-      try {
-        const fallbackSnap = await getDocs(
-          query(collection(db, COLLECTION_SESSIONS), limit(200))
-        );
-        const records = fallbackSnap.docs
-          .map((d) => docDataToStudentRecord(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => b.totalScore - a.totalScore);
-        return { records, role: 'teacher' };
-      } catch (fallbackErr) {
-        handleFirestoreError(fallbackErr, OperationType.LIST, COLLECTION_SESSIONS);
-      }
+    const rawMsg = err instanceof Error ? err.message : '';
+    if (rawMsg.startsWith('{')) {
+      throw err;
     }
     handleFirestoreError(err, OperationType.LIST, COLLECTION_SESSIONS);
   }
